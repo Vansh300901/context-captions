@@ -1,0 +1,134 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --bg-primary: #0b0f17;
+  --bg-surface: #131a26;
+  --bg-elevated: #1c2536;
+  --border-subtle: #283449;
+  --text-primary: #f8fafc;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-contrast: #082f49;
+  --hazard-bg: #7f1d1d;
+  --hazard-border: #ef4444;
+  --hazard-text: #fef2f2;
+  --attention-bg: #78350f;
+  --attention-border: #f59e0b;
+  --attention-text: #fffbeb;
+  --ambient-bg: #1e293b;
+  --ambient-text: #e2e8f0;
+  --focus-ring: #38bdf8;
+}
+
+[data-theme="high-contrast"] {
+  --bg-primary: #000000;
+  --bg-surface: #0a0a0a;
+  --bg-elevated: #141414;
+  --border-subtle: #ffffff;
+  --text-primary: #ffffff;
+  --text-secondary: #ffe600;
+  --text-muted: #e5e5e5;
+  --accent: #ffe600;
+  --accent-contrast: #000000;
+  --hazard-bg: #b91c1c;
+  --hazard-border: #ffffff;
+  --hazard-text: #ffffff;
+  --attention-bg: #ffe600;
+  --attention-border: #ffffff;
+  --attention-text: #000000;
+  --ambient-bg: #1a1a1a;
+  --ambient-text: #ffffff;
+  --focus-ring: #ffe600;
+}
+
+[data-theme="light"] {
+  --bg-primary: #f8f7f4;
+  --bg-surface: #ffffff;
+  --bg-elevated: #efede8;
+  --border-subtle: #d6d3cd;
+  --text-primary: #111827;
+  --text-secondary: #374151;
+  --text-muted: #4b5563;
+  --accent: #0369a1;
+  --accent-contrast: #ffffff;
+  --hazard-bg: #b91c1c;
+  --hazard-border: #7f1d1d;
+  --hazard-text: #ffffff;
+  --attention-bg: #d97706;
+  --attention-border: #92400e;
+  --attention-text: #ffffff;
+  --ambient-bg: #e5e7eb;
+  --ambient-text: #111827;
+  --focus-ring: #0369a1;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: "Atkinson Hyperlegible", "Inter", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+[data-font="atkinson"] {
+  --caption-font: "Atkinson Hyperlegible", "Inter", system-ui, sans-serif;
+}
+
+[data-font="inter"] {
+  --caption-font: "Inter", system-ui, sans-serif;
+}
+
+[data-font="dyslexic"] {
+  --caption-font: "OpenDyslexic", "Atkinson Hyperlegible", system-ui, sans-serif;
+  letter-spacing: 0.03em;
+  word-spacing: 0.08em;
+}
+
+.caption-font {
+  font-family: var(--caption-font, "Atkinson Hyperlegible", system-ui, sans-serif);
+}
+
+*:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+@keyframes hazardPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.5);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(239, 68, 68, 0);
+  }
+}
+
+.hazard-pulse {
+  animation: hazardPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes borderFlash {
+  0%,
+  100% {
+    box-shadow: inset 0 0 0 4px var(--hazard-border);
+  }
+  50% {
+    box-shadow: inset 0 0 0 8px #ef4444;
+  }
+}
+
+.hazard-screen-flash {
+  animation: borderFlash 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hazard-pulse,
+  .hazard-screen-flash {
+    animation: none !important;
+  }
+}
