@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import time
+import traceback
 import uuid
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -154,10 +155,10 @@ async def websocket_stream(ws: WebSocket) -> None:
     speech_buffer = np.zeros(0, dtype=np.float32)
     speech_active = False
     silence_samples = 0
-    speech_max_samples = int(5.0 * sr)
-    speech_partial_interval = int(1.2 * sr)
+    speech_max_samples = int(4.5 * sr)
+    speech_partial_interval = int(1.0 * sr)
     samples_since_partial = 0
-    silence_finalize_samples = int(0.8 * sr)
+    silence_finalize_samples = int(0.7 * sr)
     current_caption_id = str(uuid.uuid4())
 
     queue_dropped = 0
@@ -315,6 +316,9 @@ async def websocket_stream(ws: WebSocket) -> None:
                     run_asr_flag,
                     should_run_sed,
                 )
+            except Exception:
+                traceback.print_exc()
+                continue
             finally:
                 inference_busy = False
 

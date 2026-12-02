@@ -46,7 +46,7 @@ def _spectral_flatness(audio: np.ndarray) -> float:
     return geo_mean / arith_mean
 
 
-def is_speech_frame(audio: np.ndarray, sr: int = 16000, energy_db_thresh: float = -42.0) -> bool:
+def is_speech_frame(audio: np.ndarray, sr: int = 16000, energy_db_thresh: float = -50.0) -> bool:
     """Lightweight energy + speech-band ratio + spectral flatness VAD."""
     if audio.size < 320:
         return False
@@ -63,7 +63,7 @@ def is_speech_frame(audio: np.ndarray, sr: int = 16000, energy_db_thresh: float 
 
     # Pure high-frequency alarms (>3kHz narrowband) shouldn't falsely trigger speech alone
     flatness = _spectral_flatness(audio)
-    return speech_ratio >= 0.40 and flatness < 0.72
+    return speech_ratio >= 0.28 and flatness < 0.88
 
 
 @dataclass

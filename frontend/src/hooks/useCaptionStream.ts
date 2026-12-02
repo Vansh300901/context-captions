@@ -28,11 +28,18 @@ export function useCaptionStream(settings: AccessibilitySettings) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const heartbeatTimerRef = useRef<number | null>(null);
   const channelRef = useRef<BroadcastChannel | null>(null);
   const lastTimelineKeyRef = useRef<string>("");
+  const calmModeRef = useRef(settings.calmMode);
+  calmModeRef.current = settings.calmMode;
 
   const connect = useCallback(() => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (
+      wsRef.current &&
+      (wsRef.current.readyState === WebSocket.OPEN ||
+        wsRef.current.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -43,7 +50,15 @@ export function useCaptionStream(settings: AccessibilitySettings) {
 
     ws.onopen = () => {
       setWsState("open");
-      ws.send(JSON.stringify({ type: "config", calm_mode: settings.calmMode }));
+      ws.send(JSON.stringify({ type: "config", calm_mode: calmModeRef.current }));
+      if (heartbeatTimerRef.current !== null) {
+        window.clearInterval(heartbeatTimerRef.current);
+      }
+      heartbeatTimerRef.current = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "ping" }));
+        }
+      }, 15000);
     };
 
     ws.onmessage = (event) => {
@@ -102,6 +117,10 @@ export function useCaptionStream(settings: AccessibilitySettings) {
 
     ws.onclose = () => {
       setWsState("closed");
+      if (heartbeatTimerRef.current !== null) {
+        window.clearInterval(heartbeatTimerRef.current);
+        heartbeatTimerRef.current = null;
+      }
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
       }
@@ -115,13 +134,16 @@ export function useCaptionStream(settings: AccessibilitySettings) {
     };
 
     wsRef.current = ws;
-  }, [settings.calmMode]);
+  }, []);
 
   useEffect(() => {
     connect();
     const channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
     channelRef.current = channel;
     return () => {
+      if (heartbeatTimerRef.current !== null) {
+        window.clearInterval(heartbeatTimerRef.current);
+      }
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
       }

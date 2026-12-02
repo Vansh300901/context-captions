@@ -204,13 +204,17 @@ class ContextCaptionPipeline:
             with torch.inference_mode():
                 moved = {k: v.to(model_device) for k, v in inputs.items()}
                 logits = self._sed_model(**moved).logits[0]
-        except RuntimeError:
-            # Graceful MPS -> CPU fallback
-            self._sed_model.to("cpu")
-            self.device = "cpu"
-            with torch.inference_mode():
-                moved = {k: v.to("cpu") for k, v in inputs.items()}
-                logits = self._sed_model(**moved).logits[0]
+        except Exception:
+            try:
+                # Graceful GPU -> CPU fallback
+                self._sed_model.to("cpu")
+                self.device = "cpu"
+                with torch.inference_mode():
+                    moved = {k: v.to("cpu") for k, v in inputs.items()}
+                    logits = self._sed_model(**moved).logits[0]
+            except Exception as exc:
+                self.warnings.append(f"SED inference error ({str(exc)[:100]}); using spectral fallback.")
+                return self._mock_sed(audio_16k), (time.perf_counter() - t0) * 1000.0
 
         probs = torch.sigmoid(logits).detach().cpu().numpy()
 
@@ -246,16 +250,46 @@ class ContextCaptionPipeline:
             return text, (time.perf_counter() - t0) * 1000.0
 
         assert self._whisper is not None
-        segments, _ = self._whisper.transcribe(
-            audio_16k,
-            beam_size=1,
-            best_of=1,
-            language="en",
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 300},
-            condition_on_previous_text=False,
-        )
-        text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        try:
+            segments, _ = self._whisper.transcribe(
+                audio_16k,
+                beam_size=1,
+                best_of=1,
+                language="en",
+                vad_filter=False,
+                condition_on_previous_text=False,
+            )
+            text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        except Exception as exc:
+            if self.asr_device == "cuda":
+                from faster_whisper import WhisperModel
+
+                self.warnings.append(f"Whisper CUDA runtime fallback to CPU ({str(exc)[:100]}).")
+                self._whisper = WhisperModel(
+                    self.settings.whisper_model,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=self.settings.cpu_threads,
+                )
+                self.asr_device = "cpu"
+                self.asr_compute_type = "int8"
+                try:
+                    segments, _ = self._whisper.transcribe(
+                        audio_16k,
+                        beam_size=1,
+                        best_of=1,
+                        language="en",
+                        vad_filter=False,
+                        condition_on_previous_text=False,
+                    )
+                    text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+                except Exception as cpu_exc:
+                    self.warnings.append(f"Whisper CPU error ({str(cpu_exc)[:100]}).")
+                    text = ""
+            else:
+                self.warnings.append(f"Whisper error ({str(exc)[:100]}).")
+                text = ""
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return text, elapsed_ms
 
@@ -297,11 +331,19 @@ class ContextCaptionPipeline:
             with torch.inference_mode():
                 moved = {k: v.to(model_device) for k, v in inputs.items()}
                 logits = self._ser_model(**moved).logits[0]
-        except RuntimeError:
-            self._ser_model.to("cpu")
-            with torch.inference_mode():
-                moved = {k: v.to("cpu") for k, v in inputs.items()}
-                logits = self._ser_model(**moved).logits[0]
+        except Exception:
+            try:
+                self._ser_model.to("cpu")
+                with torch.inference_mode():
+                    moved = {k: v.to("cpu") for k, v in inputs.items()}
+                    logits = self._ser_model(**moved).logits[0]
+            except Exception as exc:
+                self.warnings.append(f"SER inference fallback ({str(exc)[:100]}).")
+                if whisper_from_sed or prosody.is_whisper:
+                    return "whispered", 0.80, (time.perf_counter() - t0) * 1000.0
+                if prosody.is_loud_urgent:
+                    return "urgent", 0.80, (time.perf_counter() - t0) * 1000.0
+                return "neutral", 0.70, (time.perf_counter() - t0) * 1000.0
 
         probs = torch.softmax(logits, dim=-1).detach().cpu().numpy()
         best_idx = int(np.argmax(probs))
