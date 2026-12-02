@@ -214,8 +214,8 @@ class ContextCaptionPipeline:
 
         probs = torch.sigmoid(logits).detach().cpu().numpy()
 
-        # Take top-15 candidates and apply tier-specific thresholds
-        top_indices = np.argsort(probs)[::-1][:15]
+        # Take top-25 candidates and apply tier-specific thresholds
+        top_indices = np.argsort(probs)[::-1][:25]
         detections: list[tuple[str, SoundMapping, float]] = []
         thresholds = {
             "hazard": self.settings.hazard_threshold,

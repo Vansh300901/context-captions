@@ -46,7 +46,7 @@ def main() -> None:
     rows = []
 
     for name, audio in clips:
-        window = audio[: min(audio.size, 3 * settings.sample_rate)]
+        window = audio[: min(audio.size, 5 * settings.sample_rate)]
         last_res = None
         for _ in range(args.runs):
             res = pipeline.process_window(

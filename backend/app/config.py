@@ -17,9 +17,9 @@ class Settings(BaseSettings):
     asr_lora_path: str | None = None
     device: str = "auto"  # "auto" | "cuda" | "mps" | "cpu"
     sample_rate: int = 16000
-    hazard_threshold: float = 0.25
-    attention_threshold: float = 0.28
-    ambient_threshold: float = 0.30
+    hazard_threshold: float = 0.12
+    attention_threshold: float = 0.14
+    ambient_threshold: float = 0.15
     enable_sed: bool = True
     enable_ser: bool = True
     mock_models: bool = False
