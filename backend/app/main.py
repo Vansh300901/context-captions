@@ -149,7 +149,7 @@ async def websocket_stream(ws: WebSocket) -> None:
     sr = settings.sample_rate
     sed_ring = np.zeros(0, dtype=np.float32)
     sed_max_samples = int(3.0 * sr)
-    sed_step_samples = int(0.8 * sr)
+    sed_step_samples = int(0.5 * sr)
     samples_since_sed = 0
 
     speech_buffer = np.zeros(0, dtype=np.float32)
@@ -273,7 +273,7 @@ async def websocket_stream(ws: WebSocket) -> None:
             )
             should_run_sed = (
                 samples_since_sed >= sed_step_samples
-                and sed_ring.size >= int(0.8 * sr)
+                and sed_ring.size >= int(0.5 * sr)
             )
 
             if not (should_finalize_speech or should_partial_speech or should_run_sed):

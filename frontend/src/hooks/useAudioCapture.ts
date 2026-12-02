@@ -3,8 +3,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 const TARGET_SAMPLE_RATE = 16000;
 const CHUNK_SAMPLES = 4096; // ~256ms at 16 kHz
 
-// Cache MediaElementAudioSourceNode per HTMLMediaElement to avoid InvalidStateError
-const mediaSourceCache = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
+interface MediaBinding {
+  ctx: AudioContext;
+  source: MediaElementAudioSourceNode;
+}
+
+// Keep each HTMLMediaElement bound to a single live AudioContext + source node
+const mediaSourceCache = new WeakMap<HTMLMediaElement, MediaBinding>();
 
 function downsampleTo16kInt16(input: Float32Array, inputRate: number): Int16Array {
   if (inputRate === TARGET_SAMPLE_RATE) {
@@ -39,8 +44,10 @@ export function useAudioCapture(onChunk: (pcm16Buffer: ArrayBuffer) => void) {
   const [audioLevel, setAudioLevel] = useState(0);
   const [captureError, setCaptureError] = useState<string | null>(null);
 
+  const captureKindRef = useRef<"mic" | "media" | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const gainZeroRef = useRef<GainNode | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const sourceNodeRef = useRef<AudioNode | null>(null);
   const pendingRef = useRef<number[]>([]);
@@ -49,71 +56,75 @@ export function useAudioCapture(onChunk: (pcm16Buffer: ArrayBuffer) => void) {
 
   const stopCapture = useCallback(() => {
     if (processorRef.current) {
+      if (sourceNodeRef.current) {
+        try {
+          sourceNodeRef.current.disconnect(processorRef.current);
+        } catch {
+          // Ignore if already disconnected
+        }
+      }
       processorRef.current.disconnect();
       processorRef.current.onaudioprocess = null;
       processorRef.current = null;
     }
-    if (sourceNodeRef.current) {
-      try {
-        sourceNodeRef.current.disconnect();
-      } catch {
-        // Ignore disconnect errors
-      }
-      sourceNodeRef.current = null;
+    if (gainZeroRef.current) {
+      gainZeroRef.current.disconnect();
+      gainZeroRef.current = null;
     }
     if (micStreamRef.current) {
       micStreamRef.current.getTracks().forEach((t) => t.stop());
       micStreamRef.current = null;
     }
-    if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
+    // Only close the AudioContext when stopping microphone capture; media elements keep their bound AudioContext alive.
+    if (
+      captureKindRef.current === "mic" &&
+      audioCtxRef.current &&
+      audioCtxRef.current.state !== "closed"
+    ) {
       audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
+    sourceNodeRef.current = null;
+    captureKindRef.current = null;
     pendingRef.current = [];
     setAudioLevel(0);
     setIsCapturing(false);
   }, []);
 
-  const attachProcessor = useCallback(
-    (ctx: AudioContext, source: AudioNode, routeToSpeakers: boolean) => {
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
-      const gainZero = ctx.createGain();
-      gainZero.gain.value = 0;
+  const attachProcessor = useCallback((ctx: AudioContext, source: AudioNode) => {
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const gainZero = ctx.createGain();
+    gainZero.gain.value = 0;
 
-      processor.onaudioprocess = (event) => {
-        const input = event.inputBuffer.getChannelData(0);
-        let sumSq = 0;
-        for (let i = 0; i < input.length; i++) {
-          sumSq += input[i] * input[i];
-        }
-        const rms = Math.sqrt(sumSq / input.length);
-        setAudioLevel(Math.min(1, rms * 4.5));
+    processor.onaudioprocess = (event) => {
+      const input = event.inputBuffer.getChannelData(0);
+      let sumSq = 0;
+      for (let i = 0; i < input.length; i++) {
+        sumSq += input[i] * input[i];
+      }
+      const rms = Math.sqrt(sumSq / input.length);
+      setAudioLevel(Math.min(1, rms * 4.5));
 
-        const int16 = downsampleTo16kInt16(input, ctx.sampleRate);
-        for (let i = 0; i < int16.length; i++) {
-          pendingRef.current.push(int16[i]);
-        }
-
-        while (pendingRef.current.length >= CHUNK_SAMPLES) {
-          const slice = pendingRef.current.splice(0, CHUNK_SAMPLES);
-          const packet = new Int16Array(slice);
-          onChunkRef.current(packet.buffer);
-        }
-      };
-
-      source.connect(processor);
-      processor.connect(gainZero);
-      gainZero.connect(ctx.destination);
-
-      if (routeToSpeakers) {
-        source.connect(ctx.destination);
+      const int16 = downsampleTo16kInt16(input, ctx.sampleRate);
+      for (let i = 0; i < int16.length; i++) {
+        pendingRef.current.push(int16[i]);
       }
 
-      processorRef.current = processor;
-      sourceNodeRef.current = source;
-    },
-    [],
-  );
+      while (pendingRef.current.length >= CHUNK_SAMPLES) {
+        const slice = pendingRef.current.splice(0, CHUNK_SAMPLES);
+        const packet = new Int16Array(slice);
+        onChunkRef.current(packet.buffer);
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(gainZero);
+    gainZero.connect(ctx.destination);
+
+    processorRef.current = processor;
+    gainZeroRef.current = gainZero;
+    sourceNodeRef.current = source;
+  }, []);
 
   const startMicrophone = useCallback(async () => {
     setCaptureError(null);
@@ -135,7 +146,8 @@ export function useAudioCapture(onChunk: (pcm16Buffer: ArrayBuffer) => void) {
       const source = ctx.createMediaStreamSource(stream);
       micStreamRef.current = stream;
       audioCtxRef.current = ctx;
-      attachProcessor(ctx, source, false);
+      captureKindRef.current = "mic";
+      attachProcessor(ctx, source);
       setIsCapturing(true);
     } catch (err) {
       const message =
@@ -150,34 +162,22 @@ export function useAudioCapture(onChunk: (pcm16Buffer: ArrayBuffer) => void) {
       setCaptureError(null);
       stopCapture();
       try {
-        const ctx = new AudioContext();
-        if (ctx.state === "suspended") {
-          await ctx.resume();
+        let binding = mediaSourceCache.get(element);
+        if (!binding || binding.ctx.state === "closed") {
+          const ctx = new AudioContext();
+          const source = ctx.createMediaElementSource(element);
+          source.connect(ctx.destination);
+          binding = { ctx, source };
+          mediaSourceCache.set(element, binding);
         }
 
-        let source = mediaSourceCache.get(element);
-        if (!source) {
-          source = ctx.createMediaElementSource(element);
-          mediaSourceCache.set(element, source);
-        } else if (source.context !== ctx) {
-          // If an earlier AudioContext was closed, captureStream fallback is safer
-          const captureFn =
-            (element as HTMLMediaElement & { captureStream?: () => MediaStream }).captureStream ||
-            (element as HTMLMediaElement & { mozCaptureStream?: () => MediaStream })
-              .mozCaptureStream;
-          if (captureFn) {
-            const mediaStream = captureFn.call(element);
-            const streamSource = ctx.createMediaStreamSource(mediaStream);
-            audioCtxRef.current = ctx;
-            attachProcessor(ctx, streamSource, false);
-            setIsCapturing(true);
-            return;
-          }
-          throw new Error("Please reload or pick a file again to rebind audio capture.");
+        if (binding.ctx.state === "suspended") {
+          await binding.ctx.resume();
         }
 
-        audioCtxRef.current = ctx;
-        attachProcessor(ctx, source, true);
+        audioCtxRef.current = binding.ctx;
+        captureKindRef.current = "media";
+        attachProcessor(binding.ctx, binding.source);
         setIsCapturing(true);
       } catch (err) {
         const message =

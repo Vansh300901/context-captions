@@ -47,14 +47,19 @@ export function MediaDemoPlayer({
   };
 
   const loadScene = async (scene: DemoScene) => {
+    onDetachMedia();
     setIsVideo(false);
     setMediaUrl(scene.url);
     setMediaTitle(scene.title);
-    // Slight tick for src update, then play
-    window.setTimeout(() => {
-      mediaRef.current?.play().catch(() => {});
-    }, 80);
   };
+
+  useEffect(() => {
+    if (!mediaUrl) return;
+    const el = mediaRef.current;
+    if (el) {
+      el.play().catch(() => {});
+    }
+  }, [mediaUrl]);
 
   return (
     <section
@@ -117,6 +122,7 @@ export function MediaDemoPlayer({
             {mediaUrl ? (
               isVideo ? (
                 <video
+                  key={mediaUrl}
                   ref={(el) => {
                     mediaRef.current = el;
                   }}
@@ -131,6 +137,7 @@ export function MediaDemoPlayer({
                 />
               ) : (
                 <audio
+                  key={mediaUrl}
                   ref={(el) => {
                     mediaRef.current = el;
                   }}
