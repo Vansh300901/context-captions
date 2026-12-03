@@ -15,6 +15,7 @@ from app.audio_utils import (  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.debouncer import SoundEventDebouncer  # noqa: E402
 from app.main import app  # noqa: E402
+from app.pipeline import _clean_asr_text  # noqa: E402
 from app.taxonomy import map_audioset_label  # noqa: E402
 
 
@@ -57,6 +58,32 @@ def test_debouncer_aggregates_and_expires():
     # Expired after 2000ms TTL
     grouped3 = debouncer.update([], 5000)
     assert grouped3["hazard"] == []
+
+
+def test_debouncer_fast_clear_on_consecutive_misses_and_clean_asr():
+    debouncer = SoundEventDebouncer(
+        ttl_ms={"hazard": 5000, "attention": 5000, "ambient": 5000},
+        max_missed={"hazard": 2, "attention": 2, "ambient": 2},
+    )
+    doorbell = map_audioset_label("Doorbell")
+    assert doorbell is not None
+
+    grouped1 = debouncer.update([("Doorbell", doorbell, 0.85)], 1000)
+    assert len(grouped1["attention"]) == 1
+
+    # First empty frame keeps event active (1 miss)
+    grouped2 = debouncer.update([], 1350)
+    assert len(grouped2["attention"]) == 1
+
+    # Second consecutive empty frame clears immediately even before TTL
+    grouped3 = debouncer.update([], 1700)
+    assert grouped3["attention"] == []
+    assert not debouncer.has_active()
+
+    # Hallucination filter suppresses quiet phantom phrase but keeps genuine speech
+    assert _clean_asr_text("Thank you.", -50.0) == ""
+    assert _clean_asr_text("[BLANK_AUDIO]", -20.0) == ""
+    assert _clean_asr_text("Thank you for calling.", -22.0) == "Thank you for calling."
 
 
 def test_audio_utils_prosody_and_speaker_tracker():

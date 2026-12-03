@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { SYNC_CHANNEL_NAME } from "../hooks/useCaptionStream";
 import { DEFAULT_SETTINGS, type PopoutSyncPayload } from "../types";
+import { groupCaptionTurns, speakerMeta } from "./CaptionStream";
 
 export function PopoutView() {
   const [data, setData] = useState<PopoutSyncPayload>({
@@ -25,13 +26,13 @@ export function PopoutView() {
 
   const topHazard = data.hazards[0];
   const topAttention = data.attentions[0];
-  const latest = data.captions.slice(-2);
+  const latestTurns = useMemo(() => groupCaptionTurns(data.captions).slice(-2), [data.captions]);
 
   return (
     <div
       data-theme={data.settings.theme}
       data-font={data.settings.font}
-      className="flex h-screen flex-col justify-between p-3"
+      className="flex h-screen flex-col justify-between p-4"
       style={{
         backgroundColor: "var(--bg-primary)",
         color: "var(--text-primary)",
@@ -39,7 +40,7 @@ export function PopoutView() {
     >
       {(topHazard || topAttention) && (
         <div
-          className="mb-2 flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-bold"
+          className="mb-2 flex items-center gap-2 rounded-md border px-3 py-1.5 text-[13px] font-semibold"
           style={{
             backgroundColor: topHazard ? "var(--hazard-bg)" : "var(--attention-bg)",
             borderColor: topHazard ? "var(--hazard-border)" : "var(--attention-border)",
@@ -52,22 +53,32 @@ export function PopoutView() {
       )}
 
       <div className="flex flex-1 flex-col justify-end gap-2 overflow-hidden">
-        {latest.length === 0 ? (
-          <p className="text-sm opacity-70">Waiting for live captions from main window...</p>
+        {latestTurns.length === 0 ? (
+          <p className="text-sm" style={{ color: "var(--text-muted)" }}>
+            Waiting for live captions...
+          </p>
         ) : (
-          latest.map((entry) => {
-            const spk = data.speakerNames[entry.speaker_id] || entry.speaker_label;
+          latestTurns.map((turn) => {
+            const spk = data.speakerNames[turn.speaker_id] || turn.speaker_label;
+            const meta = speakerMeta(turn.speaker_id);
+            const finalText = turn.finalSegments.join(" ");
             return (
-              <div key={entry.id} className="caption-font leading-snug">
-                <span className="mr-2 text-xs font-bold" style={{ color: "var(--accent)" }}>
+              <div key={turn.id} className="caption-font leading-snug">
+                <span className="mr-2 text-[13px] font-semibold" style={{ color: meta.color }}>
                   {spk}
-                  {entry.emotion !== "neutral" && !data.settings.calmMode
-                    ? ` [${entry.emotion}]`
+                  {turn.latest_emotion !== "neutral" && !data.settings.calmMode
+                    ? ` (${turn.latest_emotion})`
                     : ""}
                   :
                 </span>
-                <span style={{ fontSize: `${Math.max(18, data.settings.fontSizePx - 2)}px` }}>
-                  {entry.text}
+                <span style={{ fontSize: `${Math.max(18, data.settings.fontSizePx - 4)}px` }}>
+                  {finalText}
+                  {turn.interimText && (
+                    <span style={{ opacity: 0.7 }}>
+                      {finalText ? " " : ""}
+                      {turn.interimText}
+                    </span>
+                  )}
                 </span>
               </div>
             );

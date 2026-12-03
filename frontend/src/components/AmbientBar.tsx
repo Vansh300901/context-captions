@@ -9,65 +9,62 @@ interface AmbientBarProps {
 }
 
 function AmbientIcon({ icon }: { icon: string }) {
-  if (icon === "music") return <Music className="h-3.5 w-3.5" aria-hidden="true" />;
+  if (icon === "music") return <Music className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
   if (icon === "laugh" || icon === "clap" || icon === "cheer") {
-    return <Smile className="h-3.5 w-3.5" aria-hidden="true" />;
+    return <Smile className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
   }
-  if (icon === "users") return <Users className="h-3.5 w-3.5" aria-hidden="true" />;
-  return <Wind className="h-3.5 w-3.5" aria-hidden="true" />;
+  if (icon === "users") return <Users className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+  return <Wind className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
 }
 
 export function AmbientBar({ ambients, calmMode, audioLevel, isCapturing }: AmbientBarProps) {
   return (
     <footer
       aria-label="Ambient sound context"
-      className="flex min-h-12 flex-wrap items-center justify-between gap-3 border-t px-4 py-2"
+      className="flex min-h-10 flex-wrap items-center justify-between gap-3 border-t px-5 py-2 text-[13px]"
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border-subtle)",
+        color: "var(--text-secondary)",
       }}
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-          Ambient
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+          Environment
         </span>
         {calmMode ? (
-          <span className="text-xs italic" style={{ color: "var(--text-muted)" }}>
-            Calm Mode active — non-critical ambient tags hidden
-          </span>
+          <span style={{ color: "var(--text-muted)" }}>Calm mode active</span>
         ) : ambients.length === 0 ? (
-          <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-            Quiet / speech only
-          </span>
+          <span style={{ color: "var(--text-muted)" }}>Quiet</span>
         ) : (
-          ambients.map((item) => (
-            <span
-              key={item.id}
-              className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium"
-              style={{
-                backgroundColor: "var(--ambient-bg)",
-                color: "var(--ambient-text)",
-                borderColor: "var(--border-subtle)",
-              }}
-            >
-              <AmbientIcon icon={item.icon} />
-              <span>{item.display_name}</span>
-              <span className="opacity-70">· {item.duration_s.toFixed(0)}s</span>
-            </span>
-          ))
+          <div className="flex flex-wrap items-center gap-4">
+            {ambients.map((item) => (
+              <span
+                key={item.id}
+                className="tabular-nums inline-flex items-center gap-1.5 font-medium"
+                style={{ color: "var(--text-primary)" }}
+              >
+                <AmbientIcon icon={item.icon} />
+                <span>{item.display_name}</span>
+                <span style={{ color: "var(--text-muted)" }}>
+                  {item.duration_s.toFixed(0)}s
+                </span>
+              </span>
+            ))}
+          </div>
         )}
       </div>
 
-      {/* Live audio input meter */}
+      {/* Input level bar */}
       <div className="flex items-center gap-2">
         <Volume2 className="h-4 w-4" style={{ color: "var(--text-muted)" }} aria-hidden="true" />
         <div
-          className="h-2 w-24 overflow-hidden rounded-full"
+          className="h-1.5 w-24 overflow-hidden rounded-full"
           style={{ backgroundColor: "var(--bg-elevated)" }}
           aria-label="Audio input level"
         >
           <div
-            className="h-full transition-all duration-75"
+            className="h-full transition-[width] duration-75 ease-out"
             style={{
               width: `${isCapturing ? Math.max(6, Math.round(audioLevel * 100)) : 0}%`,
               backgroundColor: "var(--accent)",

@@ -1,6 +1,8 @@
 import asyncio
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import time
@@ -31,7 +33,7 @@ from app.schemas import (
     SoundUpdateEvent,
     TelemetryEvent,
 )
-from app.taxonomy import map_audioset_label
+from app.taxonomy import SoundMapping, map_audioset_label
 
 DEMO_DIR = Path(__file__).resolve().parent.parent / "demo_audio"
 pipeline = ContextCaptionPipeline(settings)
@@ -137,6 +139,43 @@ async def trigger_test_cue(body: TestCueRequest) -> dict:
     }
 
 
+@dataclass
+class _StreamState:
+    sed_ring: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    pre_roll: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    speech_buffer: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    speech_active: bool = False
+    silence_samples: int = 0
+    samples_since_sed: int = 0
+    last_partial_samples: int = 0
+    last_partial_mono: float = 0.0
+    last_audio_mono: float = 0.0
+    manual_cue_until_mono: float = 0.0
+    current_caption_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    pending_finals: deque[tuple[str, np.ndarray, int]] = field(
+        default_factory=lambda: deque(maxlen=2)
+    )
+    latest_sed_detections: list[tuple[str, SoundMapping, float]] = field(default_factory=list)
+    latest_rms_db: float = -80.0
+    calm_mode: bool = False
+    queue_dropped: int = 0
+    last_sound_sig: str = ""
+    last_sed_ms: float = 0.0
+    last_asr_ms: float = 0.0
+    last_ser_ms: float = 0.0
+    last_status_mono: float = 0.0
+
+
+def _sound_signature(grouped: dict[str, list], calm_mode: bool) -> str:
+    parts: list[str] = []
+    for tier in ("hazard", "attention", "ambient"):
+        if tier == "ambient" and calm_mode:
+            continue
+        for ev in grouped[tier]:
+            parts.append(f"{tier}:{ev.id}:{ev.duration_s:.1f}")
+    return "|".join(parts)
+
+
 @app.websocket("/ws/stream")
 async def websocket_stream(ws: WebSocket) -> None:
     await ws.accept()
@@ -144,40 +183,266 @@ async def websocket_stream(ws: WebSocket) -> None:
 
     debouncer = SoundEventDebouncer()
     speaker_tracker = SimpleSpeakerTracker()
-    calm_mode = False
+    state = _StreamState()
+    send_lock = asyncio.Lock()
+    sed_event = asyncio.Event()
+    asr_event = asyncio.Event()
+    stop_event = asyncio.Event()
 
     sr = settings.sample_rate
-    sed_ring = np.zeros(0, dtype=np.float32)
-    sed_max_samples = int(3.0 * sr)
-    sed_step_samples = int(0.5 * sr)
-    samples_since_sed = 0
+    sed_max_samples = int(1.5 * sr)
+    sed_step_samples = int(0.35 * sr)
+    pre_roll_max_samples = int(0.45 * sr)
+    silence_finalize_samples = int(0.65 * sr)
+    speech_max_samples = int(7.0 * sr)
+    speech_overlap_samples = int(0.35 * sr)
+    partial_min_samples = int(0.45 * sr)
+    partial_step_samples = int(0.45 * sr)
 
-    speech_buffer = np.zeros(0, dtype=np.float32)
-    speech_active = False
-    silence_samples = 0
-    speech_max_samples = int(4.5 * sr)
-    speech_partial_interval = int(1.0 * sr)
-    samples_since_partial = 0
-    silence_finalize_samples = int(0.7 * sr)
-    current_caption_id = str(uuid.uuid4())
-
-    queue_dropped = 0
-    inference_busy = False
+    async def safe_send(text: str) -> None:
+        if stop_event.is_set():
+            return
+        async with send_lock:
+            try:
+                await ws.send_text(text)
+            except Exception:
+                stop_event.set()
 
     async def send_status() -> None:
-        state = "error" if pipeline.error else ("ready" if pipeline.ready else "loading")
+        state_str = "error" if pipeline.error else ("ready" if pipeline.ready else "loading")
         ev = ServerStatusEvent(
-            state=state,
+            state=state_str,
             models=pipeline.model_summary(),
             device=pipeline.device,
             message=pipeline.error or ("; ".join(pipeline.warnings) if pipeline.warnings else None),
         )
-        await ws.send_text(ev.model_dump_json())
+        await safe_send(ev.model_dump_json())
+
+    async def emit_sound_events(grouped: dict[str, list], rms_db: float, force: bool = False) -> bool:
+        sig = _sound_signature(grouped, state.calm_mode)
+        if not force and not sig and not state.last_sound_sig:
+            return False
+        state.last_sound_sig = sig
+        await safe_send(
+            SoundUpdateEvent(
+                hazards=grouped["hazard"],
+                attentions=grouped["attention"],
+                ambients=[] if state.calm_mode else grouped["ambient"],
+                audio_level_db=round(rms_db, 1),
+            ).model_dump_json()
+        )
+        return True
+
+    def enqueue_final_speech(utterance: np.ndarray, cid: str, ts_ms: int) -> None:
+        if len(state.pending_finals) == state.pending_finals.maxlen:
+            state.queue_dropped += 1
+        state.pending_finals.append((cid, utterance, ts_ms))
+
+    async def sed_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(sed_event.wait(), timeout=0.35)
+            except asyncio.TimeoutError:
+                pass
+            sed_event.clear()
+            if stop_event.is_set() or not pipeline.ready:
+                continue
+
+            now_mono = time.monotonic()
+            now_ms = int(time.time() * 1000)
+
+            # Respect recent manual cue briefly when no audio is streaming
+            if now_mono < state.manual_cue_until_mono and (now_mono - state.last_audio_mono) > 0.6:
+                continue
+
+            audio_recent = (now_mono - state.last_audio_mono) <= 0.75
+            if audio_recent and state.sed_ring.size >= int(0.45 * sr):
+                ring = state.sed_ring.copy()
+                state.samples_since_sed = 0
+                rms_db = compute_rms_db(ring)
+                if rms_db < -50.0:
+                    detections: list[tuple[str, SoundMapping, float]] = []
+                    sed_ms = 0.0
+                else:
+                    try:
+                        detections, sed_ms = await loop.run_in_executor(
+                            inference_executor, pipeline.run_sed, ring
+                        )
+                    except Exception:
+                        traceback.print_exc()
+                        continue
+
+                state.latest_sed_detections = detections
+                state.last_sed_ms = round(sed_ms, 1)
+                grouped = debouncer.update(detections, now_ms)
+                emitted = await emit_sound_events(grouped, rms_db, force=bool(detections))
+                if sed_ms > 0 and (emitted or detections):
+                    await safe_send(
+                        TelemetryEvent(
+                            asr_ms=state.last_asr_ms,
+                            sed_ms=state.last_sed_ms,
+                            ser_ms=state.last_ser_ms,
+                            total_ms=round(state.last_sed_ms + state.last_asr_ms + state.last_ser_ms, 1),
+                            rtf=round((sed_ms / 1000.0) / max(0.25, ring.size / float(sr)), 3),
+                            audio_duration_s=round(ring.size / float(sr), 2),
+                            queue_dropped=state.queue_dropped,
+                        ).model_dump_json()
+                    )
+            elif debouncer.has_active():
+                # Immediately flush expired alerts when stream stops or goes quiet
+                state.latest_sed_detections = []
+                grouped = debouncer.update([], now_ms)
+                await emit_sound_events(grouped, -80.0, force=True)
+
+    async def asr_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(asr_event.wait(), timeout=0.25)
+            except asyncio.TimeoutError:
+                pass
+            asr_event.clear()
+            if stop_event.is_set() or not pipeline.ready:
+                continue
+
+            now_mono = time.monotonic()
+            # Finalize dangling utterance if client paused audio without explicit reset
+            if (
+                state.speech_active
+                and (now_mono - state.last_audio_mono) > 0.7
+                and state.speech_buffer.size >= int(0.35 * sr)
+            ):
+                enqueue_final_speech(
+                    state.speech_buffer.copy(),
+                    state.current_caption_id,
+                    int(time.time() * 1000),
+                )
+                state.speech_buffer = np.zeros(0, dtype=np.float32)
+                state.speech_active = False
+                state.silence_samples = 0
+                state.last_partial_samples = 0
+                state.current_caption_id = str(uuid.uuid4())
+
+            # Priority 1: finalized utterances
+            while state.pending_finals and not stop_event.is_set():
+                cid, audio_seg, ts_ms = state.pending_finals.popleft()
+                try:
+                    text, asr_ms = await loop.run_in_executor(
+                        inference_executor, pipeline.run_asr, audio_seg
+                    )
+                except Exception:
+                    traceback.print_exc()
+                    continue
+
+                state.last_asr_ms = round(asr_ms, 1)
+                if not text:
+                    continue
+
+                try:
+                    emotion, emo_conf, ser_ms = await loop.run_in_executor(
+                        inference_executor,
+                        pipeline.run_ser,
+                        audio_seg,
+                        state.latest_sed_detections,
+                    )
+                except Exception:
+                    emotion, emo_conf, ser_ms = "neutral", 0.0, 0.0
+
+                state.last_ser_ms = round(ser_ms, 1)
+                prosody = analyze_prosody(audio_seg, sr=sr)
+                spk_id, spk_label = speaker_tracker.assign_speaker(prosody, ts_ms)
+                overlap = any(m.is_overlap_cue for _, m, _ in state.latest_sed_detections)
+
+                cap_ev = CaptionEvent(
+                    id=cid,
+                    text=text,
+                    is_final=True,
+                    timestamp_ms=ts_ms,
+                    speaker_id=spk_id,
+                    speaker_label=spk_label,
+                    emotion=emotion,
+                    emotion_confidence=emo_conf,
+                    overlap_detected=overlap,
+                    loudness_db=round(compute_rms_db(audio_seg), 1),
+                )
+                await safe_send(cap_ev.model_dump_json())
+
+                total_ms = round(asr_ms + ser_ms, 1)
+                dur_s = max(0.25, audio_seg.size / float(sr))
+                await safe_send(
+                    TelemetryEvent(
+                        asr_ms=state.last_asr_ms,
+                        sed_ms=state.last_sed_ms,
+                        ser_ms=state.last_ser_ms,
+                        total_ms=total_ms,
+                        rtf=round((total_ms / 1000.0) / dur_s, 3),
+                        audio_duration_s=round(dur_s, 2),
+                        queue_dropped=state.queue_dropped,
+                    ).model_dump_json()
+                )
+
+            # Priority 2: live partial update for current active utterance (skip SER for speed)
+            now_mono = time.monotonic()
+            if (
+                not stop_event.is_set()
+                and state.speech_active
+                and state.speech_buffer.size >= partial_min_samples
+                and (now_mono - state.last_partial_mono) >= 0.45
+                and (state.speech_buffer.size - state.last_partial_samples) >= int(0.35 * sr)
+            ):
+                audio_seg = state.speech_buffer.copy()
+                cid = state.current_caption_id
+                state.last_partial_mono = now_mono
+                state.last_partial_samples = audio_seg.size
+                ts_ms = int(time.time() * 1000)
+                try:
+                    text, asr_ms = await loop.run_in_executor(
+                        inference_executor, pipeline.run_asr, audio_seg
+                    )
+                except Exception:
+                    continue
+
+                state.last_asr_ms = round(asr_ms, 1)
+                if not text or not state.speech_active or state.current_caption_id != cid:
+                    continue
+
+                spk_num = getattr(speaker_tracker, "_current_idx", 0) + 1
+                spk_id = f"spk_{spk_num}"
+                spk_label = f"Speaker {spk_num}"
+                overlap = any(m.is_overlap_cue for _, m, _ in state.latest_sed_detections)
+
+                cap_ev = CaptionEvent(
+                    id=cid,
+                    text=text,
+                    is_final=False,
+                    timestamp_ms=ts_ms,
+                    speaker_id=spk_id,
+                    speaker_label=spk_label,
+                    emotion="neutral",
+                    emotion_confidence=0.0,
+                    overlap_detected=overlap,
+                    loudness_db=round(compute_rms_db(audio_seg), 1),
+                )
+                await safe_send(cap_ev.model_dump_json())
+
+                dur_s = max(0.25, audio_seg.size / float(sr))
+                await safe_send(
+                    TelemetryEvent(
+                        asr_ms=state.last_asr_ms,
+                        sed_ms=state.last_sed_ms,
+                        ser_ms=state.last_ser_ms,
+                        total_ms=state.last_asr_ms,
+                        rtf=round((asr_ms / 1000.0) / dur_s, 3),
+                        audio_duration_s=round(dur_s, 2),
+                        queue_dropped=state.queue_dropped,
+                    ).model_dump_json()
+                )
 
     await send_status()
+    sed_task = asyncio.create_task(sed_loop())
+    asr_task = asyncio.create_task(asr_loop())
 
     try:
-        while True:
+        while not stop_event.is_set():
             msg = await ws.receive()
             if msg["type"] == "websocket.disconnect":
                 break
@@ -194,14 +459,19 @@ async def websocket_stream(ws: WebSocket) -> None:
                 if msg_type == "reset":
                     debouncer.reset()
                     speaker_tracker.reset()
-                    sed_ring = np.zeros(0, dtype=np.float32)
-                    speech_buffer = np.zeros(0, dtype=np.float32)
-                    speech_active = False
-                    silence_samples = 0
-                    samples_since_sed = 0
-                    samples_since_partial = 0
-                    current_caption_id = str(uuid.uuid4())
-                    await ws.send_text(
+                    state.sed_ring = np.zeros(0, dtype=np.float32)
+                    state.pre_roll = np.zeros(0, dtype=np.float32)
+                    state.speech_buffer = np.zeros(0, dtype=np.float32)
+                    state.speech_active = False
+                    state.silence_samples = 0
+                    state.samples_since_sed = 0
+                    state.last_partial_samples = 0
+                    state.manual_cue_until_mono = 0.0
+                    state.pending_finals.clear()
+                    state.latest_sed_detections = []
+                    state.last_sound_sig = ""
+                    state.current_caption_id = str(uuid.uuid4())
+                    await safe_send(
                         SoundUpdateEvent(
                             hazards=[],
                             attentions=[],
@@ -210,22 +480,16 @@ async def websocket_stream(ws: WebSocket) -> None:
                         ).model_dump_json()
                     )
                 elif msg_type == "config":
-                    calm_mode = bool(payload.get("calm_mode", calm_mode))
+                    state.calm_mode = bool(payload.get("calm_mode", state.calm_mode))
                 elif msg_type == "test_cue":
                     cue_key = str(payload.get("cue", ""))
                     if cue_key in TEST_CUE_MAP:
                         raw_label, conf = TEST_CUE_MAP[cue_key]
                         mapping = map_audioset_label(raw_label)
                         if mapping is not None:
+                            state.manual_cue_until_mono = time.monotonic() + 2.5
                             grouped = debouncer.update([(raw_label, mapping, conf)], now_ms)
-                            await ws.send_text(
-                                SoundUpdateEvent(
-                                    hazards=grouped["hazard"],
-                                    attentions=grouped["attention"],
-                                    ambients=[] if calm_mode else grouped["ambient"],
-                                    audio_level_db=-18.0,
-                                ).model_dump_json()
-                            )
+                            await emit_sound_events(grouped, -18.0, force=True)
                 elif msg_type == "ping":
                     await send_status()
                 continue
@@ -239,148 +503,79 @@ async def websocket_stream(ws: WebSocket) -> None:
                 continue
 
             if not pipeline.ready:
-                # Notify client gently while models warm up
-                await send_status()
+                now_mono = time.monotonic()
+                if (now_mono - state.last_status_mono) > 1.0:
+                    state.last_status_mono = now_mono
+                    await send_status()
                 continue
 
-            # Update rolling 3.0s ring buffer for SED
-            sed_ring = np.concatenate((sed_ring, chunk))
-            if sed_ring.size > sed_max_samples:
-                sed_ring = sed_ring[-sed_max_samples:]
-            samples_since_sed += chunk.size
+            state.last_audio_mono = time.monotonic()
+            state.latest_rms_db = compute_rms_db(chunk)
 
-            # Speech VAD & utterance accumulation
-            frame_has_speech = is_speech_frame(chunk, sr=sr)
-            if frame_has_speech:
-                speech_buffer = np.concatenate((speech_buffer, chunk))
-                speech_active = True
-                silence_samples = 0
-                samples_since_partial += chunk.size
-            elif speech_active:
-                speech_buffer = np.concatenate((speech_buffer, chunk))
-                silence_samples += chunk.size
-                samples_since_partial += chunk.size
+            # Update compact rolling 1.5s ring buffer for fast SED onset & rapid clear
+            state.sed_ring = np.concatenate((state.sed_ring, chunk))
+            if state.sed_ring.size > sed_max_samples:
+                state.sed_ring = state.sed_ring[-sed_max_samples:]
+            state.samples_since_sed += chunk.size
+            if state.samples_since_sed >= sed_step_samples:
+                sed_event.set()
 
-            should_finalize_speech = speech_active and (
-                silence_samples >= silence_finalize_samples
-                or speech_buffer.size >= speech_max_samples
-            )
-            should_partial_speech = (
-                speech_active
-                and not should_finalize_speech
-                and samples_since_partial >= speech_partial_interval
-                and speech_buffer.size >= int(0.6 * sr)
-            )
-            should_run_sed = (
-                samples_since_sed >= sed_step_samples
-                and sed_ring.size >= int(0.5 * sr)
-            )
-
-            if not (should_finalize_speech or should_partial_speech or should_run_sed):
-                # Emit lightweight audio level tick so meter stays responsive
-                continue
-
-            if inference_busy:
-                queue_dropped += 1
-                continue
-
-            # Snapshot buffers before offloading to single-worker executor
-            sed_snapshot = sed_ring.copy() if should_run_sed else np.zeros(0, dtype=np.float32)
-            speech_snapshot = (
-                speech_buffer.copy()
-                if (should_finalize_speech or should_partial_speech)
-                else None
-            )
-            run_asr_flag = should_finalize_speech or should_partial_speech
-            is_final_flag = should_finalize_speech
-            caption_id_for_run = current_caption_id
-
-            if should_run_sed:
-                samples_since_sed = 0
-            if should_partial_speech:
-                samples_since_partial = 0
-            if should_finalize_speech:
-                speech_buffer = np.zeros(0, dtype=np.float32)
-                speech_active = False
-                silence_samples = 0
-                samples_since_partial = 0
-                current_caption_id = str(uuid.uuid4())
-
-            inference_busy = True
-            try:
-                result = await loop.run_in_executor(
-                    inference_executor,
-                    pipeline.process_window,
-                    sed_snapshot,
-                    speech_snapshot,
-                    run_asr_flag,
-                    should_run_sed,
-                )
-            except Exception:
-                traceback.print_exc()
-                continue
-            finally:
-                inference_busy = False
-
-            # Update debouncer whenever SED ran (or to expire stale events cleanly)
-            if should_run_sed:
-                grouped = debouncer.update(result.sound_detections, now_ms)
-                await ws.send_text(
-                    SoundUpdateEvent(
-                        hazards=grouped["hazard"],
-                        attentions=grouped["attention"],
-                        ambients=[] if calm_mode else grouped["ambient"],
-                        audio_level_db=result.loudness_db,
-                    ).model_dump_json()
-                )
-            else:
-                # Still expire stale events silently if needed
-                debouncer.update([], now_ms)
-
-            if run_asr_flag and result.text:
-                prosody = analyze_prosody(speech_snapshot, sr=sr) if speech_snapshot is not None else None
-                if prosody is not None:
-                    spk_id, spk_label = speaker_tracker.assign_speaker(prosody, now_ms)
+            # Speech VAD with pre-roll so sentence openings are never clipped
+            if is_speech_frame(chunk, sr=sr):
+                if not state.speech_active:
+                    if state.pre_roll.size > 0:
+                        state.speech_buffer = np.concatenate((state.pre_roll, chunk))
+                    else:
+                        state.speech_buffer = chunk.copy()
+                    state.speech_active = True
+                    state.last_partial_samples = 0
                 else:
-                    spk_id, spk_label = "spk_1", "Speaker 1"
+                    state.speech_buffer = np.concatenate((state.speech_buffer, chunk))
+                state.silence_samples = 0
+            elif state.speech_active:
+                state.speech_buffer = np.concatenate((state.speech_buffer, chunk))
+                state.silence_samples += chunk.size
+            else:
+                state.pre_roll = np.concatenate((state.pre_roll, chunk))
+                if state.pre_roll.size > pre_roll_max_samples:
+                    state.pre_roll = state.pre_roll[-pre_roll_max_samples:]
 
-                cap_ev = CaptionEvent(
-                    id=caption_id_for_run,
-                    text=result.text,
-                    is_final=is_final_flag,
-                    timestamp_ms=now_ms,
-                    speaker_id=spk_id,
-                    speaker_label=spk_label,
-                    emotion=result.emotion,
-                    emotion_confidence=result.emotion_confidence,
-                    overlap_detected=result.overlap_detected,
-                    loudness_db=round(compute_rms_db(speech_snapshot), 1)
-                    if speech_snapshot is not None
-                    else result.loudness_db,
-                )
-                await ws.send_text(cap_ev.model_dump_json())
+            if state.speech_active:
+                hit_max_len = state.speech_buffer.size >= speech_max_samples
+                hit_silence = state.silence_samples >= silence_finalize_samples
+                if hit_silence or hit_max_len:
+                    utterance = state.speech_buffer.copy()
+                    cid = state.current_caption_id
+                    enqueue_final_speech(utterance, cid, now_ms)
+                    state.current_caption_id = str(uuid.uuid4())
+                    state.last_partial_samples = 0
 
-            telem = TelemetryEvent(
-                asr_ms=result.asr_ms,
-                sed_ms=result.sed_ms,
-                ser_ms=result.ser_ms,
-                total_ms=result.total_ms,
-                rtf=result.rtf,
-                audio_duration_s=round(
-                    (
-                        speech_snapshot.size
-                        if (run_asr_flag and speech_snapshot is not None)
-                        else sed_snapshot.size
-                    )
-                    / float(sr),
-                    2,
-                ),
-                queue_dropped=queue_dropped,
-            )
-            await ws.send_text(telem.model_dump_json())
+                    if hit_max_len and not hit_silence:
+                        # Carry small acoustic overlap into the next turn so words aren't cut in half
+                        state.speech_buffer = utterance[-speech_overlap_samples:].copy()
+                        state.speech_active = True
+                        state.silence_samples = 0
+                    else:
+                        state.speech_buffer = np.zeros(0, dtype=np.float32)
+                        state.pre_roll = np.zeros(0, dtype=np.float32)
+                        state.speech_active = False
+                        state.silence_samples = 0
+                    asr_event.set()
+                elif (
+                    state.speech_buffer.size >= partial_min_samples
+                    and (state.speech_buffer.size - state.last_partial_samples) >= partial_step_samples
+                ):
+                    asr_event.set()
 
     except WebSocketDisconnect:
-        return
+        pass
+    finally:
+        stop_event.set()
+        sed_event.set()
+        asr_event.set()
+        sed_task.cancel()
+        asr_task.cancel()
+        await asyncio.gather(sed_task, asr_task, return_exceptions=True)
 
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"

@@ -13,23 +13,38 @@ class _TrackedEvent:
     confidence: float
     first_seen_ms: int
     last_seen_ms: int
+    missed_frames: int = 0
 
 
 class SoundEventDebouncer:
-    """Aggregates, deduplicates, and expires sound events over sliding windows."""
+    """Aggregates, deduplicates, and rapidly expires sound events when sound stops."""
 
     DEFAULT_TTL_MS: dict[TierName, int] = {
-        "hazard": 4500,
-        "attention": 4000,
-        "ambient": 5000,
+        "hazard": 1500,
+        "attention": 1200,
+        "ambient": 1200,
     }
 
-    def __init__(self, ttl_ms: dict[TierName, int] | None = None) -> None:
+    DEFAULT_MAX_MISSED: dict[TierName, int] = {
+        "hazard": 2,
+        "attention": 2,
+        "ambient": 2,
+    }
+
+    def __init__(
+        self,
+        ttl_ms: dict[TierName, int] | None = None,
+        max_missed: dict[TierName, int] | None = None,
+    ) -> None:
         self._ttl_ms = ttl_ms or dict(self.DEFAULT_TTL_MS)
+        self._max_missed = max_missed or dict(self.DEFAULT_MAX_MISSED)
         self._active: dict[str, _TrackedEvent] = {}
 
     def reset(self) -> None:
         self._active.clear()
+
+    def has_active(self) -> bool:
+        return bool(self._active)
 
     def update(
         self,
@@ -56,19 +71,27 @@ class SoundEventDebouncer:
                     confidence=conf,
                     first_seen_ms=now_ms,
                     last_seen_ms=now_ms,
+                    missed_frames=0,
                 )
             else:
                 existing.last_seen_ms = now_ms
+                existing.missed_frames = 0
                 existing.confidence = max(existing.confidence * 0.6 + conf * 0.4, conf)
                 if conf > existing.confidence:
                     existing.raw_label = raw_label
                     existing.display_name = mapping.display_name
 
-        # Prune expired events
+        # Track consecutive misses for active events absent from this frame
+        for key, ev in self._active.items():
+            if key not in frame_best:
+                ev.missed_frames += 1
+
+        # Prune expired events either by TTL or consecutive missed SED frames
         expired_keys = [
             key
             for key, ev in self._active.items()
             if (now_ms - ev.last_seen_ms) > self._ttl_ms[ev.tier]
+            or ev.missed_frames >= self._max_missed[ev.tier]
         ]
         for key in expired_keys:
             del self._active[key]

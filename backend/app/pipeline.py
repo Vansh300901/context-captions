@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 import time
 import numpy as np
 import torch
@@ -8,6 +9,45 @@ from app.audio_utils import analyze_prosody, compute_rms_db, is_speech_frame
 from app.config import Settings
 from app.schemas import EmotionLabel
 from app.taxonomy import SoundMapping, map_audioset_label
+
+
+WHISPER_HF_MAP: dict[str, str] = {
+    "tiny.en": "openai/whisper-tiny.en",
+    "base.en": "openai/whisper-base.en",
+    "small.en": "openai/whisper-small.en",
+    "medium.en": "openai/whisper-medium.en",
+    "tiny": "openai/whisper-tiny",
+    "base": "openai/whisper-base",
+    "small": "openai/whisper-small",
+    "medium": "openai/whisper-medium",
+}
+
+_SILENCE_HALLUCINATIONS = {
+    "thank you",
+    "thanks for watching",
+    "thank you for watching",
+    "you",
+    "bye",
+    "subscribe",
+    "mbc",
+}
+
+_BRACKET_ONLY_RE = re.compile(r"^(?:\[[^\]]*\]|\([^)]*\)|[\s.,!?;:\-])*$")
+
+
+def _clean_asr_text(text: str, rms_db: float) -> str:
+    """Trim whitespace, suppress silence hallucinations, and drop empty bracketed artifacts."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return ""
+    if _BRACKET_ONLY_RE.match(cleaned):
+        return ""
+    stripped = re.sub(r"[^a-zA-Z0-9\s']", "", cleaned).strip().lower()
+    if not stripped:
+        return ""
+    if rms_db < -42.0 and stripped in _SILENCE_HALLUCINATIONS:
+        return ""
+    return cleaned
 
 
 SER_LABEL_MAP: dict[str, EmotionLabel] = {
@@ -47,6 +87,9 @@ class ContextCaptionPipeline:
         self.warnings: list[str] = []
 
         self._whisper = None
+        self._hf_whisper_processor = None
+        self._hf_whisper_model = None
+        self._hf_whisper_id: str = ""
         self._sed_extractor = None
         self._sed_model = None
         self._sed_id2label: dict[int, str] = {}
@@ -79,21 +122,38 @@ class ContextCaptionPipeline:
             self.ready = True
             return
 
-        from faster_whisper import WhisperModel
-        from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
+        from transformers import (
+            AutoFeatureExtractor,
+            AutoModelForAudioClassification,
+            WhisperForConditionalGeneration,
+            WhisperProcessor,
+        )
 
-        # 1. ASR: Faster-Whisper (CUDA float16 on Colab T4, or int8 CPU on Apple Silicon/CPU)
+        # 1. ASR: PyTorch CUDA FP16 Whisper on GPU (avoids CUDA 13/12 ctranslate2 mismatch),
+        # or faster-whisper int8 on CPU / Apple Silicon.
         if self.device == "cuda":
+            hf_id = (
+                self.settings.whisper_model
+                if "/" in self.settings.whisper_model
+                else WHISPER_HF_MAP.get(self.settings.whisper_model, "openai/whisper-small.en")
+            )
             try:
-                self._whisper = WhisperModel(
-                    self.settings.whisper_model,
-                    device="cuda",
-                    compute_type="float16",
-                )
+                self._hf_whisper_processor = WhisperProcessor.from_pretrained(hf_id)
+                hf_model = WhisperForConditionalGeneration.from_pretrained(hf_id)
+                hf_model.eval()
+                hf_model.to("cuda", dtype=torch.float16)
+                self._hf_whisper_model = hf_model
+                self._hf_whisper_id = hf_id
                 self.asr_device = "cuda"
-                self.asr_compute_type = "float16"
+                self.asr_compute_type = "float16 (torch)"
             except Exception as exc:
-                self.warnings.append(f"Whisper CUDA fallback to CPU ({str(exc)[:100]}).")
+                self._hf_whisper_model = None
+                self._hf_whisper_processor = None
+                self.warnings.append(
+                    f"PyTorch Whisper CUDA fallback to CPU int8 ({str(exc)[:100]})."
+                )
+                from faster_whisper import WhisperModel
+
                 self._whisper = WhisperModel(
                     self.settings.whisper_model,
                     device="cpu",
@@ -103,6 +163,8 @@ class ContextCaptionPipeline:
                 self.asr_device = "cpu"
                 self.asr_compute_type = "int8"
         else:
+            from faster_whisper import WhisperModel
+
             self._whisper = WhisperModel(
                 self.settings.whisper_model,
                 device="cpu",
@@ -112,7 +174,7 @@ class ContextCaptionPipeline:
             self.asr_device = "cpu"
             self.asr_compute_type = "int8"
 
-        # 2. SED: Audio Spectrogram Transformer (AudioSet 527 multi-label)
+        # 2. SED: Audio Spectrogram Transformer (AudioSet 527 multi-label, FP16 on CUDA)
         if self.settings.enable_sed:
             try:
                 self._sed_extractor = AutoFeatureExtractor.from_pretrained(self.settings.sed_model_id)
@@ -127,10 +189,13 @@ class ContextCaptionPipeline:
 
                 sed_model.eval()
                 try:
-                    sed_model.to(self.device)
+                    if self.device == "cuda":
+                        sed_model.to("cuda", dtype=torch.float16)
+                    else:
+                        sed_model.to(self.device)
                 except Exception:
                     self.device = "cpu"
-                    sed_model.to("cpu")
+                    sed_model.to("cpu", dtype=torch.float32)
 
                 self._sed_model = sed_model
                 self._sed_id2label = {int(k): v for k, v in sed_model.config.id2label.items()}
@@ -141,16 +206,19 @@ class ContextCaptionPipeline:
         else:
             self.warnings.append("SED neural model disabled (ENABLE_SED=0); using spectral fallback.")
 
-        # 3. SER: Speech Emotion Recognition (Wav2Vec2 SUPERB ER)
+        # 3. SER: Speech Emotion Recognition (Wav2Vec2 SUPERB ER, FP16 on CUDA)
         if self.settings.enable_ser:
             try:
                 self._ser_extractor = AutoFeatureExtractor.from_pretrained(self.settings.ser_model_id)
                 ser_model = AutoModelForAudioClassification.from_pretrained(self.settings.ser_model_id)
                 ser_model.eval()
                 try:
-                    ser_model.to(self.device)
+                    if self.device == "cuda":
+                        ser_model.to("cuda", dtype=torch.float16)
+                    else:
+                        ser_model.to(self.device)
                 except Exception:
-                    ser_model.to("cpu")
+                    ser_model.to("cpu", dtype=torch.float32)
 
                 self._ser_model = ser_model
                 self._ser_id2label = {int(k): v for k, v in ser_model.config.id2label.items()}
@@ -176,8 +244,13 @@ class ContextCaptionPipeline:
             else "fallback-spectral"
         )
         ser_desc = self.settings.ser_model_id if self._ser_model is not None else "fallback-prosody"
+        asr_desc = (
+            f"{self._hf_whisper_id} ({self.asr_device} {self.asr_compute_type})"
+            if self._hf_whisper_model is not None
+            else f"faster-whisper/{self.settings.whisper_model} ({self.asr_device} {self.asr_compute_type})"
+        )
         return {
-            "asr": f"faster-whisper/{self.settings.whisper_model} ({self.asr_device} {self.asr_compute_type})",
+            "asr": asr_desc,
             "sed": sed_desc,
             "ser": ser_desc,
         }
@@ -198,16 +271,23 @@ class ContextCaptionPipeline:
             sampling_rate=self.settings.sample_rate,
             return_tensors="pt",
         )
-        model_device = next(self._sed_model.parameters()).device
+        first_param = next(self._sed_model.parameters())
+        model_device = first_param.device
+        model_dtype = first_param.dtype
 
         try:
             with torch.inference_mode():
-                moved = {k: v.to(model_device) for k, v in inputs.items()}
+                moved = {
+                    k: v.to(model_device, dtype=model_dtype)
+                    if v.is_floating_point()
+                    else v.to(model_device)
+                    for k, v in inputs.items()
+                }
                 logits = self._sed_model(**moved).logits[0]
         except Exception:
             try:
-                # Graceful GPU -> CPU fallback
-                self._sed_model.to("cpu")
+                # Graceful GPU -> CPU FP32 fallback
+                self._sed_model.to("cpu", dtype=torch.float32)
                 self.device = "cpu"
                 with torch.inference_mode():
                     moved = {k: v.to("cpu") for k, v in inputs.items()}
@@ -216,7 +296,7 @@ class ContextCaptionPipeline:
                 self.warnings.append(f"SED inference error ({str(exc)[:100]}); using spectral fallback.")
                 return self._mock_sed(audio_16k), (time.perf_counter() - t0) * 1000.0
 
-        probs = torch.sigmoid(logits).detach().cpu().numpy()
+        probs = torch.sigmoid(logits.float()).detach().cpu().numpy()
 
         # Take top-25 candidates and apply tier-specific thresholds
         top_indices = np.argsort(probs)[::-1][:25]
@@ -240,58 +320,66 @@ class ContextCaptionPipeline:
         return detections, elapsed_ms
 
     def run_asr(self, audio_16k: np.ndarray) -> tuple[str, float]:
-        """Transcribe speech segment with faster-whisper."""
+        """Transcribe speech segment with PyTorch CUDA FP16 Whisper or faster-whisper."""
         t0 = time.perf_counter()
         if audio_16k.size < int(0.35 * self.settings.sample_rate):
+            return "", 0.0
+
+        rms_db = compute_rms_db(audio_16k)
+        if rms_db < -54.0:
             return "", 0.0
 
         if self.settings.mock_models:
             text = "Testing context aware closed captions." if is_speech_frame(audio_16k) else ""
             return text, (time.perf_counter() - t0) * 1000.0
 
-        assert self._whisper is not None
-        try:
-            segments, _ = self._whisper.transcribe(
-                audio_16k,
-                beam_size=1,
-                best_of=1,
-                language="en",
-                vad_filter=False,
-                condition_on_previous_text=False,
-            )
-            text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
-        except Exception as exc:
-            if self.asr_device == "cuda":
-                from faster_whisper import WhisperModel
+        raw_text = ""
+        if self._hf_whisper_model is not None and self._hf_whisper_processor is not None:
+            try:
+                model_param = next(self._hf_whisper_model.parameters())
+                feats = self._hf_whisper_processor(
+                    audio_16k,
+                    sampling_rate=self.settings.sample_rate,
+                    return_tensors="pt",
+                ).input_features.to(model_param.device, dtype=model_param.dtype)
 
-                self.warnings.append(f"Whisper CUDA runtime fallback to CPU ({str(exc)[:100]}).")
-                self._whisper = WhisperModel(
-                    self.settings.whisper_model,
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=self.settings.cpu_threads,
+                gen_kwargs: dict[str, object] = {
+                    "max_new_tokens": 96,
+                    "num_beams": 1,
+                    "do_sample": False,
+                    "no_repeat_ngram_size": 3,
+                }
+                if not self._hf_whisper_id.endswith(".en"):
+                    gen_kwargs["language"] = "en"
+                    gen_kwargs["task"] = "transcribe"
+
+                with torch.inference_mode():
+                    predicted_ids = self._hf_whisper_model.generate(feats, **gen_kwargs)
+                raw_text = self._hf_whisper_processor.batch_decode(
+                    predicted_ids,
+                    skip_special_tokens=True,
+                )[0]
+            except Exception as exc:
+                self.warnings.append(f"Whisper CUDA generate fallback ({str(exc)[:100]}).")
+                raw_text = ""
+        elif self._whisper is not None:
+            try:
+                segments, _ = self._whisper.transcribe(
+                    audio_16k,
+                    beam_size=1,
+                    best_of=1,
+                    language="en",
+                    vad_filter=False,
+                    condition_on_previous_text=False,
                 )
-                self.asr_device = "cpu"
-                self.asr_compute_type = "int8"
-                try:
-                    segments, _ = self._whisper.transcribe(
-                        audio_16k,
-                        beam_size=1,
-                        best_of=1,
-                        language="en",
-                        vad_filter=False,
-                        condition_on_previous_text=False,
-                    )
-                    text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
-                except Exception as cpu_exc:
-                    self.warnings.append(f"Whisper CPU error ({str(cpu_exc)[:100]}).")
-                    text = ""
-            else:
+                raw_text = " ".join(seg.text.strip() for seg in segments if seg.text.strip())
+            except Exception as exc:
                 self.warnings.append(f"Whisper error ({str(exc)[:100]}).")
-                text = ""
+                raw_text = ""
 
+        cleaned = _clean_asr_text(raw_text, rms_db)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return text, elapsed_ms
+        return cleaned, elapsed_ms
 
     def run_ser(
         self,
@@ -325,15 +413,22 @@ class ContextCaptionPipeline:
             return_tensors="pt",
             padding=True,
         )
-        model_device = next(self._ser_model.parameters()).device
+        first_ser_param = next(self._ser_model.parameters())
+        model_device = first_ser_param.device
+        model_dtype = first_ser_param.dtype
 
         try:
             with torch.inference_mode():
-                moved = {k: v.to(model_device) for k, v in inputs.items()}
+                moved = {
+                    k: v.to(model_device, dtype=model_dtype)
+                    if v.is_floating_point()
+                    else v.to(model_device)
+                    for k, v in inputs.items()
+                }
                 logits = self._ser_model(**moved).logits[0]
         except Exception:
             try:
-                self._ser_model.to("cpu")
+                self._ser_model.to("cpu", dtype=torch.float32)
                 with torch.inference_mode():
                     moved = {k: v.to("cpu") for k, v in inputs.items()}
                     logits = self._ser_model(**moved).logits[0]
@@ -345,7 +440,7 @@ class ContextCaptionPipeline:
                     return "urgent", 0.80, (time.perf_counter() - t0) * 1000.0
                 return "neutral", 0.70, (time.perf_counter() - t0) * 1000.0
 
-        probs = torch.softmax(logits, dim=-1).detach().cpu().numpy()
+        probs = torch.softmax(logits.float(), dim=-1).detach().cpu().numpy()
         best_idx = int(np.argmax(probs))
         best_prob = float(probs[best_idx])
         raw_emotion = self._ser_id2label.get(best_idx, "neu").lower()

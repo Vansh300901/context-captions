@@ -18,7 +18,15 @@ function loadSavedSettings(): AccessibilitySettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const merged: AccessibilitySettings = { ...DEFAULT_SETTINGS, ...(parsed as Partial<AccessibilitySettings>) };
+    if ((parsed.font as string | undefined) === "inter") {
+      merged.font = "sans";
+    }
+    if (!merged.layoutMode) {
+      merged.layoutMode = "cinema";
+    }
+    return merged;
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -160,8 +168,12 @@ function MainWorkspace() {
       {captureError && (
         <div
           role="alert"
-          className="border-b bg-red-950/70 px-4 py-2 text-xs text-red-200"
-          style={{ borderColor: "#ef4444" }}
+          className="border-b px-5 py-2 text-[13px] font-medium"
+          style={{
+            backgroundColor: "var(--hazard-bg)",
+            borderColor: "var(--hazard-border)",
+            color: "var(--hazard-text)",
+          }}
         >
           Audio capture error: {captureError}
         </div>

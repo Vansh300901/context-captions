@@ -66,11 +66,13 @@ export interface DemoScene {
 }
 
 export type ThemeMode = "dark" | "high-contrast" | "light";
-export type FontChoice = "atkinson" | "inter" | "dyslexic";
+export type FontChoice = "atkinson" | "sans" | "dyslexic";
+export type CaptionLayoutMode = "cinema" | "split" | "log";
 
 export interface AccessibilitySettings {
   theme: ThemeMode;
   font: FontChoice;
+  layoutMode: CaptionLayoutMode;
   fontSizePx: number;
   lineHeight: number;
   readingWidthCh: number;
@@ -83,9 +85,10 @@ export interface AccessibilitySettings {
 export const DEFAULT_SETTINGS: AccessibilitySettings = {
   theme: "dark",
   font: "atkinson",
-  fontSizePx: 22,
-  lineHeight: 1.6,
-  readingWidthCh: 62,
+  layoutMode: "cinema",
+  fontSizePx: 26,
+  lineHeight: 1.55,
+  readingWidthCh: 60,
   calmMode: false,
   emotionStyling: true,
   hazardFlash: false,

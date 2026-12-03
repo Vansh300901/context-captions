@@ -24,7 +24,7 @@ export function HazardBanner({
       <div
         role="alert"
         aria-live="assertive"
-        className="hazard-pulse flex min-h-14 items-center justify-between gap-4 border-b-2 px-4 py-2.5"
+        className="flex min-h-11 items-center justify-between gap-4 border-b px-5 py-2 transition-[background-color,color] duration-150 ease-out"
         style={{
           backgroundColor: "var(--hazard-bg)",
           borderColor: "var(--hazard-border)",
@@ -32,33 +32,21 @@ export function HazardBanner({
         }}
       >
         <div className="flex items-center gap-3">
-          <ShieldAlert className="h-6 w-6 shrink-0" aria-hidden="true" />
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-extrabold uppercase tracking-wider">
-                Safety Hazard Detected
-              </span>
-              <span className="text-base font-bold">{topHazard.display_name}</span>
-            </div>
-            <p className="text-xs opacity-90">
-              Ongoing {topHazard.duration_s.toFixed(1)}s ·{" "}
-              {Math.round(topHazard.confidence * 100)}% confidence
-            </p>
-          </div>
+          <ShieldAlert className="h-5 w-5 shrink-0" aria-hidden="true" />
+          <span className="text-base font-bold tracking-tight">
+            Safety hazard: {topHazard.display_name}
+          </span>
         </div>
-        {hazards.length > 1 && (
-          <div className="flex flex-wrap gap-1.5">
-            {hazards.slice(1, 3).map((item) => (
-              <span
-                key={item.id}
-                className="rounded-full border px-2.5 py-0.5 text-xs font-semibold"
-                style={{ borderColor: "var(--hazard-border)" }}
-              >
-                {item.display_name}
-              </span>
-            ))}
-          </div>
-        )}
+        <div className="tabular-nums flex items-center gap-3 text-[13px] font-medium opacity-95">
+          {hazards.length > 1 && (
+            <span>
+              +{hazards.slice(1, 3).map((item) => item.display_name).join(", ")}
+            </span>
+          )}
+          <span>
+            {topHazard.duration_s.toFixed(1)}s · {Math.round(topHazard.confidence * 100)}%
+          </span>
+        </div>
       </div>
     );
   }
@@ -68,7 +56,7 @@ export function HazardBanner({
       <div
         role="status"
         aria-live="polite"
-        className="flex min-h-14 items-center justify-between gap-4 border-b-2 px-4 py-2.5"
+        className="flex min-h-11 items-center justify-between gap-4 border-b px-5 py-2 transition-[background-color,color] duration-150 ease-out"
         style={{
           backgroundColor: "var(--attention-bg)",
           borderColor: "var(--attention-border)",
@@ -76,29 +64,24 @@ export function HazardBanner({
         }}
       >
         <div className="flex items-center gap-3">
-          <Bell className="h-5 w-5 shrink-0" aria-hidden="true" />
-          <div>
-            <span className="mr-2 text-xs font-extrabold uppercase tracking-wider">
-              Attention Cue
-            </span>
-            <span className="text-base font-bold">{topAttention.display_name}</span>
-            <span className="ml-2 text-xs opacity-90">
-              ({topAttention.duration_s.toFixed(1)}s ·{" "}
-              {Math.round(topAttention.confidence * 100)}%)
-            </span>
-          </div>
+          <Bell className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span className="text-sm font-semibold">
+            Attention cue: {topAttention.display_name}
+          </span>
         </div>
+        <span className="tabular-nums text-[13px] font-medium opacity-95">
+          {topAttention.duration_s.toFixed(1)}s · {Math.round(topAttention.confidence * 100)}%
+        </span>
       </div>
     );
   }
 
-  // Calm idle state with fixed height to eliminate layout shift
   const ready = wsState === "open" && serverStatus.state === "ready";
   return (
     <div
-      className="flex min-h-14 items-center justify-between gap-3 border-b px-4 py-2 text-xs"
+      className="flex min-h-10 items-center justify-between gap-3 border-b px-5 py-1.5 text-[13px]"
       style={{
-        backgroundColor: "var(--bg-surface)",
+        backgroundColor: "var(--bg-primary)",
         borderColor: "var(--border-subtle)",
         color: "var(--text-muted)",
       }}
@@ -108,29 +91,28 @@ export function HazardBanner({
           <>
             <AlertTriangle className="h-4 w-4 text-red-400" aria-hidden="true" />
             <span className="text-red-400">
-              Backend model error: {serverStatus.message || "Check server logs"}
+              Backend error: {serverStatus.message || "Check server logs"}
             </span>
           </>
         ) : ready ? (
           <>
-            <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
             <span>
-              Hazard Radar active ({serverStatus.device.toUpperCase()}) ·{" "}
-              {isCapturing ? "Listening to audio stream" : "Ready to start"}
+              {isCapturing ? "Listening" : "Ready"} · {serverStatus.device.toUpperCase()}
             </span>
           </>
         ) : (
           <>
-            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
             <span>
               {wsState !== "open"
-                ? "Connecting to caption server..."
-                : "Warming up Whisper, AST Sound Event & Emotion models..."}
+                ? "Connecting to caption stream..."
+                : "Warming up speech and sound models..."}
             </span>
           </>
         )}
       </div>
-      <span className="hidden sm:inline">Tier-1 Hazards & Attention cues appear here</span>
+      <span className="hidden sm:inline">Hazard radar monitoring</span>
     </div>
   );
 }

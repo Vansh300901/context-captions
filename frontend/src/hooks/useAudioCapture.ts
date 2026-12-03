@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 const TARGET_SAMPLE_RATE = 16000;
-const CHUNK_SAMPLES = 4096; // ~256ms at 16 kHz
+const CHUNK_SAMPLES = 2048; // ~128ms at 16 kHz for low-latency streaming
 
 interface MediaBinding {
   ctx: AudioContext;
@@ -67,64 +67,64 @@ export function useAudioCapture(onChunk: (pcm16Buffer: ArrayBuffer) => void) {
       processorRef.current.onaudioprocess = null;
       processorRef.current = null;
     }
-    if (gainZeroRef.current) {
-      gainZeroRef.current.disconnect();
-      gainZeroRef.current = null;
-    }
-    if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((t) => t.stop());
-      micStreamRef.current = null;
-    }
-    // Only close the AudioContext when stopping microphone capture; media elements keep their bound AudioContext alive.
-    if (
-      captureKindRef.current === "mic" &&
-      audioCtxRef.current &&
-      audioCtxRef.current.state !== "closed"
-    ) {
-      audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
-    }
-    sourceNodeRef.current = null;
-    captureKindRef.current = null;
-    pendingRef.current = [];
-    setAudioLevel(0);
-    setIsCapturing(false);
-  }, []);
-
-  const attachProcessor = useCallback((ctx: AudioContext, source: AudioNode) => {
-    const processor = ctx.createScriptProcessor(4096, 1, 1);
-    const gainZero = ctx.createGain();
-    gainZero.gain.value = 0;
-
-    processor.onaudioprocess = (event) => {
-      const input = event.inputBuffer.getChannelData(0);
-      let sumSq = 0;
-      for (let i = 0; i < input.length; i++) {
-        sumSq += input[i] * input[i];
+      if (gainZeroRef.current) {
+        gainZeroRef.current.disconnect();
+        gainZeroRef.current = null;
       }
-      const rms = Math.sqrt(sumSq / input.length);
-      setAudioLevel(Math.min(1, rms * 4.5));
-
-      const int16 = downsampleTo16kInt16(input, ctx.sampleRate);
-      for (let i = 0; i < int16.length; i++) {
-        pendingRef.current.push(int16[i]);
+      if (micStreamRef.current) {
+        micStreamRef.current.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
       }
+        // Only close the AudioContext when stopping microphone capture; media elements keep their bound AudioContext alive.
+        if (
+          captureKindRef.current === "mic" &&
+          audioCtxRef.current &&
+          audioCtxRef.current.state !== "closed"
+        ) {
+          audioCtxRef.current.close().catch(() => { });
+          audioCtxRef.current = null;
+        }
+        sourceNodeRef.current = null;
+        captureKindRef.current = null;
+        pendingRef.current = [];
+        setAudioLevel(0);
+        setIsCapturing(false);
+      }, []);
 
-      while (pendingRef.current.length >= CHUNK_SAMPLES) {
-        const slice = pendingRef.current.splice(0, CHUNK_SAMPLES);
-        const packet = new Int16Array(slice);
-        onChunkRef.current(packet.buffer);
-      }
-    };
+      const attachProcessor = useCallback((ctx: AudioContext, source: AudioNode) => {
+        const processor = ctx.createScriptProcessor(2048, 1, 1);
+        const gainZero = ctx.createGain();
+        gainZero.gain.value = 0;
 
-    source.connect(processor);
-    processor.connect(gainZero);
-    gainZero.connect(ctx.destination);
+          processor.onaudioprocess = (event) => {
+            const input = event.inputBuffer.getChannelData(0);
+            let sumSq = 0;
+            for (let i = 0; i < input.length; i++) {
+              sumSq += input[i] * input[i];
+            }
+            const rms = Math.sqrt(sumSq / input.length);
+            setAudioLevel(Math.min(1, rms * 4.5));
 
-    processorRef.current = processor;
-    gainZeroRef.current = gainZero;
-    sourceNodeRef.current = source;
-  }, []);
+            const int16 = downsampleTo16kInt16(input, ctx.sampleRate);
+            for (let i = 0; i < int16.length; i++) {
+              pendingRef.current.push(int16[i]);
+            }
+
+          while (pendingRef.current.length >= CHUNK_SAMPLES) {
+            const slice = pendingRef.current.splice(0, CHUNK_SAMPLES);
+            const packet = new Int16Array(slice);
+            onChunkRef.current(packet.buffer);
+          }
+        };
+
+        source.connect(processor);
+        processor.connect(gainZero);
+        gainZero.connect(ctx.destination);
+
+        processorRef.current = processor;
+        gainZeroRef.current = gainZero;
+        sourceNodeRef.current = source;
+      }, []);
 
   const startMicrophone = useCallback(async () => {
     setCaptureError(null);
@@ -162,31 +162,31 @@ export function useAudioCapture(onChunk: (pcm16Buffer: ArrayBuffer) => void) {
       setCaptureError(null);
       stopCapture();
       try {
-        let binding = mediaSourceCache.get(element);
-        if (!binding || binding.ctx.state === "closed") {
-          const ctx = new AudioContext();
-          const source = ctx.createMediaElementSource(element);
-          source.connect(ctx.destination);
-          binding = { ctx, source };
-          mediaSourceCache.set(element, binding);
-        }
+          let binding = mediaSourceCache.get(element);
+          if (!binding || binding.ctx.state === "closed") {
+            const ctx = new AudioContext();
+            const source = ctx.createMediaElementSource(element);
+            source.connect(ctx.destination);
+            binding = { ctx, source };
+            mediaSourceCache.set(element, binding);
+          }
 
-        if (binding.ctx.state === "suspended") {
-          await binding.ctx.resume();
-        }
+            if (binding.ctx.state === "suspended") {
+              await binding.ctx.resume();
+            }
 
-        audioCtxRef.current = binding.ctx;
-        captureKindRef.current = "media";
-        attachProcessor(binding.ctx, binding.source);
-        setIsCapturing(true);
-      } catch (err) {
-        const message =
-          err instanceof Error ? err.message : "Unable to capture audio from media element.";
-        setCaptureError(message);
-        stopCapture();
-      }
-    },
-    [attachProcessor, stopCapture],
+            audioCtxRef.current = binding.ctx;
+            captureKindRef.current = "media";
+            attachProcessor(binding.ctx, binding.source);
+            setIsCapturing(true);
+          } catch (err) {
+            const message =
+              err instanceof Error ? err.message : "Unable to capture audio from media element.";
+            setCaptureError(message);
+            stopCapture();
+          }
+        },
+        [attachProcessor, stopCapture],
   );
 
   useEffect(() => {

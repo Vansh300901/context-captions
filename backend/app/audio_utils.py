@@ -46,7 +46,7 @@ def _spectral_flatness(audio: np.ndarray) -> float:
     return geo_mean / arith_mean
 
 
-def is_speech_frame(audio: np.ndarray, sr: int = 16000, energy_db_thresh: float = -50.0) -> bool:
+def is_speech_frame(audio: np.ndarray, sr: int = 16000, energy_db_thresh: float = -52.0) -> bool:
     """Lightweight energy + speech-band ratio + spectral flatness VAD."""
     if audio.size < 320:
         return False
@@ -63,7 +63,7 @@ def is_speech_frame(audio: np.ndarray, sr: int = 16000, energy_db_thresh: float 
 
     # Pure high-frequency alarms (>3kHz narrowband) shouldn't falsely trigger speech alone
     flatness = _spectral_flatness(audio)
-    return speech_ratio >= 0.28 and flatness < 0.88
+    return speech_ratio >= 0.22 and flatness < 0.92
 
 
 @dataclass
@@ -126,7 +126,7 @@ def analyze_prosody(audio: np.ndarray, sr: int = 16000) -> ProsodyMetrics:
 class SimpleSpeakerTracker:
     """Lightweight acoustic turn-change speaker tracker based on pause + pitch/centroid profile."""
 
-    def __init__(self, pause_threshold_ms: int = 1200, max_speakers: int = 4) -> None:
+    def __init__(self, pause_threshold_ms: int = 1400, max_speakers: int = 4) -> None:
         self.pause_threshold_ms = pause_threshold_ms
         self.max_speakers = max_speakers
         self._profiles: list[tuple[float, float]] = []  # (pitch_hz, centroid_hz)
@@ -165,7 +165,7 @@ class SimpleSpeakerTracker:
                     best_dist = dist
                     best_idx = idx
 
-            if best_dist > 0.28 and len(self._profiles) < self.max_speakers:
+            if best_dist > 0.34 and pitch > 0 and len(self._profiles) < self.max_speakers:
                 self._profiles.append((pitch or 150.0, centroid or 1200.0))
                 self._current_idx = len(self._profiles) - 1
             else:

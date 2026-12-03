@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowDown, Edit3, Users, VolumeX } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, Users, VolumeX } from "lucide-react";
 import type { AccessibilitySettings, CaptionEntry, EmotionLabel } from "../types";
 
 interface CaptionStreamProps {
@@ -9,6 +9,18 @@ interface CaptionStreamProps {
   settings: AccessibilitySettings;
 }
 
+export interface SpeakerTurn {
+  id: string;
+  speaker_id: string;
+  speaker_label: string;
+  start_ms: number;
+  last_ms: number;
+  latest_emotion: EmotionLabel;
+  overlap_detected: boolean;
+  finalSegments: string[];
+  interimText: string;
+}
+
 const SPEAKER_STYLES = [
   { color: "#38bdf8", shape: "●" },
   { color: "#f59e0b", shape: "▲" },
@@ -16,20 +28,172 @@ const SPEAKER_STYLES = [
   { color: "#c084fc", shape: "◆" },
 ];
 
-function speakerMeta(speakerId: string) {
+function speakerNumber(speakerId: string): number {
   const num = parseInt(speakerId.replace(/\D/g, ""), 10);
-  const idx = Number.isFinite(num) && num > 0 ? (num - 1) % SPEAKER_STYLES.length : 0;
+  return Number.isFinite(num) && num > 0 ? num : 1;
+}
+
+export function speakerMeta(speakerId: string) {
+  const idx = (speakerNumber(speakerId) - 1) % SPEAKER_STYLES.length;
   return SPEAKER_STYLES[idx];
 }
 
-const EMOTION_BADGE: Record<EmotionLabel, { label: string; color: string; bg: string }> = {
-  neutral: { label: "", color: "", bg: "" },
-  happy: { label: "warm / happy", color: "#34d399", bg: "rgba(52, 211, 153, 0.14)" },
-  angry: { label: "tense / angry", color: "#fb7185", bg: "rgba(251, 113, 133, 0.16)" },
-  sad: { label: "somber / sad", color: "#93c5fd", bg: "rgba(147, 197, 253, 0.14)" },
-  urgent: { label: "urgent tone", color: "#fbbf24", bg: "rgba(251, 191, 36, 0.18)" },
-  whispered: { label: "whispered", color: "#cbd5e1", bg: "rgba(148, 163, 184, 0.16)" },
+const EMOTION_LABEL: Record<EmotionLabel, string> = {
+  neutral: "",
+  happy: "warm",
+  angry: "tense",
+  sad: "somber",
+  urgent: "urgent",
+  whispered: "whispered",
 };
+
+/** Merge consecutive same-speaker caption entries into continuous flowing turns. */
+export function groupCaptionTurns(captions: CaptionEntry[]): SpeakerTurn[] {
+  const turns: SpeakerTurn[] = [];
+  const turnMaxGapMs = 45_000;
+
+  for (const entry of captions) {
+    const cleanText = entry.text.trim();
+    if (!cleanText) continue;
+
+    const last = turns[turns.length - 1];
+    const sameSpeaker =
+      last &&
+      last.speaker_id === entry.speaker_id &&
+      entry.timestamp_ms - last.last_ms <= turnMaxGapMs;
+
+    if (!sameSpeaker) {
+      turns.push({
+        id: entry.id,
+        speaker_id: entry.speaker_id,
+        speaker_label: entry.speaker_label,
+        start_ms: entry.timestamp_ms,
+        last_ms: entry.timestamp_ms,
+        latest_emotion: entry.emotion,
+        overlap_detected: entry.overlap_detected,
+        finalSegments: entry.is_final ? [cleanText] : [],
+        interimText: entry.is_final ? "" : cleanText,
+      });
+      continue;
+    }
+
+    last.last_ms = entry.timestamp_ms;
+    if (entry.emotion !== "neutral") {
+      last.latest_emotion = entry.emotion;
+    }
+    if (entry.overlap_detected) {
+      last.overlap_detected = true;
+    }
+
+    if (entry.is_final) {
+      last.finalSegments.push(cleanText);
+      last.interimText = "";
+    } else {
+      last.interimText = cleanText;
+    }
+  }
+
+  return turns;
+}
+
+function SpeakerLabelButton({
+  speakerId,
+  displaySpeaker,
+  editingSpeakerId,
+  draftName,
+  onStartEdit,
+  onDraftChange,
+  onCommitEdit,
+  onCancelEdit,
+}: {
+  speakerId: string;
+  displaySpeaker: string;
+  editingSpeakerId: string | null;
+  draftName: string;
+  onStartEdit: (id: string, current: string) => void;
+  onDraftChange: (val: string) => void;
+  onCommitEdit: (id: string) => void;
+  onCancelEdit: () => void;
+}) {
+  const meta = speakerMeta(speakerId);
+  if (editingSpeakerId === speakerId) {
+    return (
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          onCommitEdit(speakerId);
+        }}
+        className="inline-flex items-center"
+      >
+        <input
+          autoFocus
+          type="text"
+          value={draftName}
+          onChange={(e) => onDraftChange(e.target.value)}
+          onBlur={onCancelEdit}
+          aria-label="Rename speaker"
+          className="rounded border px-2 py-0.5 text-[13px] font-semibold"
+          style={{
+            backgroundColor: "var(--bg-surface)",
+            borderColor: "var(--accent)",
+            color: "var(--text-primary)",
+          }}
+        />
+      </form>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => onStartEdit(speakerId, displaySpeaker)}
+      className="inline-flex items-center gap-1.5 text-[13px] font-semibold hover:underline"
+      style={{ color: meta.color }}
+      title="Rename speaker"
+    >
+      <span aria-hidden="true">{meta.shape}</span>
+      <span>{displaySpeaker}</span>
+    </button>
+  );
+}
+
+function TurnBody({
+  turn,
+  settings,
+}: {
+  turn: SpeakerTurn;
+  settings: AccessibilitySettings;
+}) {
+  const isWhisper = settings.emotionStyling && turn.latest_emotion === "whispered";
+  const isUrgent =
+    settings.emotionStyling && !settings.calmMode && turn.latest_emotion === "urgent";
+  const finalJoined = turn.finalSegments.join(" ");
+
+  return (
+    <p
+      className="caption-font"
+      style={{
+        fontSize: `${settings.fontSizePx}px`,
+        lineHeight: settings.lineHeight,
+        fontWeight: isUrgent ? 700 : 400,
+        fontStyle: isWhisper ? "italic" : "normal",
+        color: "var(--text-primary)",
+        opacity: isWhisper ? 0.9 : 1,
+      }}
+    >
+      {isWhisper && (
+        <VolumeX className="mr-2 inline h-4 w-4 opacity-70" aria-hidden="true" />
+      )}
+      {finalJoined && <span>{finalJoined}</span>}
+      {turn.interimText && (
+        <span style={{ opacity: 0.68 }}>
+          {finalJoined ? " " : ""}
+          {turn.interimText}
+        </span>
+      )}
+    </p>
+  );
+}
 
 export function CaptionStream({
   captions,
@@ -42,11 +206,22 @@ export function CaptionStream({
   const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
 
+  const turns = useMemo(() => groupCaptionTurns(captions), [captions]);
+  const distinctSpeakers = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const t of turns) {
+      if (!seen.has(t.speaker_id)) {
+        seen.set(t.speaker_id, speakerNames[t.speaker_id] || t.speaker_label);
+      }
+    }
+    return Array.from(seen.entries());
+  }, [turns, speakerNames]);
+
   useEffect(() => {
     if (autoScroll && containerRef.current) {
       containerRef.current.scrollTop = containerRef.current.scrollHeight;
     }
-  }, [captions, autoScroll]);
+  }, [turns, autoScroll]);
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -62,174 +237,214 @@ export function CaptionStream({
     }
   };
 
+  const startEdit = (id: string, current: string) => {
+    setEditingSpeakerId(id);
+    setDraftName(current);
+  };
+
+  const commitEdit = (id: string) => {
+    onRenameSpeaker(id, draftName);
+    setEditingSpeakerId(null);
+  };
+
+  const renderTurnCues = (turn: SpeakerTurn) => {
+    const emoText =
+      settings.emotionStyling && !settings.calmMode
+        ? EMOTION_LABEL[turn.latest_emotion]
+        : "";
+    if (!emoText && !turn.overlap_detected) return null;
+    return (
+      <span className="ml-2.5 text-[13px] font-medium" style={{ color: "var(--text-muted)" }}>
+        {emoText ? `(${emoText})` : ""}
+        {turn.overlap_detected && (
+          <span className="ml-2 inline-flex items-center gap-1" style={{ color: "#f59e0b" }}>
+            <Users className="h-3.5 w-3.5" aria-hidden="true" />
+            overlapping speech
+          </span>
+        )}
+      </span>
+    );
+  };
+
   return (
     <section
       aria-label="Live caption transcript"
-      className="relative flex-1 overflow-y-auto px-4 py-6"
+      className="relative flex-1 overflow-y-auto px-5 py-8"
       ref={containerRef}
       onScroll={handleScroll}
     >
-      <div
-        className="mx-auto flex flex-col gap-4"
-        style={{ maxWidth: `${settings.readingWidthCh}ch` }}
-        aria-live="polite"
-        aria-atomic="false"
-      >
-        {captions.length === 0 ? (
-          <div
-            className="mt-10 rounded-xl border p-6 text-center"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              borderColor: "var(--border-subtle)",
-            }}
+      {turns.length === 0 ? (
+        <div className="mx-auto flex h-full max-w-xl flex-col items-center justify-center text-center">
+          <h2
+            className="text-xl font-semibold tracking-tight"
+            style={{ color: "var(--text-primary)" }}
           >
-            <p className="text-lg font-semibold">Waiting for speech or audio...</p>
-            <p className="mt-2 text-sm" style={{ color: "var(--text-secondary)" }}>
-              Click <strong>Start Live Captions</strong> to stream from your microphone, or switch
-              to <strong>File Demo</strong> to play built-in alarm, doorbell, or uploaded media
-              scenes.
-            </p>
-          </div>
-        ) : (
-          captions.map((entry) => {
-            const spkStyle = speakerMeta(entry.speaker_id);
-            const displaySpeaker = speakerNames[entry.speaker_id] || entry.speaker_label;
-            const showEmotion =
-              settings.emotionStyling && !settings.calmMode && entry.emotion !== "neutral";
-            const emo = EMOTION_BADGE[entry.emotion];
-            const isWhisper = settings.emotionStyling && entry.emotion === "whispered";
-            const isUrgent = settings.emotionStyling && entry.emotion === "urgent";
+            Ready for live speech
+          </h2>
+          <p className="mt-2 text-sm" style={{ color: "var(--text-muted)" }}>
+            Start live captions from your microphone, or switch to Media demo to play a sound scene
+            or video.
+          </p>
+        </div>
+      ) : settings.layoutMode === "split" ? (
+        <div
+          className="mx-auto grid max-w-6xl grid-cols-1 gap-8 md:grid-cols-2"
+          aria-live="polite"
+          aria-atomic="false"
+        >
+          {[0, 1].map((laneIdx) => {
+            const laneTurns = turns.filter(
+              (t) => (speakerNumber(t.speaker_id) - 1) % 2 === laneIdx,
+            );
+            const fallbackId = `spk_${laneIdx + 1}`;
+            const activeId = laneTurns[0]?.speaker_id ?? distinctSpeakers[laneIdx]?.[0] ?? fallbackId;
+            const label =
+              speakerNames[activeId] ||
+              laneTurns[0]?.speaker_label ||
+              `Speaker ${laneIdx + 1}`;
 
             return (
-              <article
-                key={entry.id}
-                className="rounded-xl border px-4 py-3 transition-opacity"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  borderColor: isUrgent && !settings.calmMode ? "#fbbf24" : "var(--border-subtle)",
-                  borderLeftWidth: "5px",
-                  borderLeftColor: spkStyle.color,
-                  opacity: entry.is_final ? 1 : 0.85,
-                }}
+              <div
+                key={laneIdx}
+                className={
+                  laneIdx === 1
+                    ? "flex flex-col gap-5 md:border-l md:pl-8"
+                    : "flex flex-col gap-5"
+                }
+                style={{ borderColor: "var(--border-subtle)" }}
               >
-                <div className="mb-1.5 flex flex-wrap items-center gap-2 text-xs">
-                  {editingSpeakerId === entry.speaker_id ? (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        onRenameSpeaker(entry.speaker_id, draftName);
-                        setEditingSpeakerId(null);
-                      }}
-                      className="flex items-center gap-1"
-                    >
-                      <input
-                        autoFocus
-                        type="text"
-                        value={draftName}
-                        onChange={(e) => setDraftName(e.target.value)}
-                        onBlur={() => setEditingSpeakerId(null)}
-                        aria-label="Rename speaker"
-                        className="rounded border px-2 py-0.5 text-xs font-semibold"
-                        style={{
-                          backgroundColor: "var(--bg-primary)",
-                          borderColor: "var(--accent)",
-                          color: "var(--text-primary)",
-                        }}
-                      />
-                    </form>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingSpeakerId(entry.speaker_id);
-                        setDraftName(displaySpeaker);
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 font-bold hover:underline"
-                      style={{ color: spkStyle.color }}
-                      title="Click to rename speaker"
-                    >
-                      <span aria-hidden="true">{spkStyle.shape}</span>
-                      <span>{displaySpeaker}</span>
-                      <Edit3 className="h-3 w-3 opacity-60" aria-hidden="true" />
-                    </button>
-                  )}
-
-                  <span style={{ color: "var(--text-muted)" }}>
-                    {new Date(entry.timestamp_ms).toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                      second: "2-digit",
-                    })}
-                  </span>
-
-                  {showEmotion && emo.label && (
-                    <span
-                      className="rounded-full px-2 py-0.5 font-semibold"
-                      style={{ color: emo.color, backgroundColor: emo.bg }}
-                    >
-                      [{emo.label}]
-                    </span>
-                  )}
-
-                  {entry.overlap_detected && (
-                    <span
-                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold"
-                      style={{
-                        color: "#fbbf24",
-                        backgroundColor: "rgba(251, 191, 36, 0.14)",
-                      }}
-                    >
-                      <Users className="h-3 w-3" aria-hidden="true" />
-                      overlapping voices
-                    </span>
-                  )}
-
-                  {!entry.is_final && (
-                    <span
-                      className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
-                      style={{
-                        backgroundColor: "var(--bg-elevated)",
-                        color: "var(--text-muted)",
-                      }}
-                    >
-                      live
-                    </span>
-                  )}
+                <div
+                  className="flex items-center justify-between border-b pb-2"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  <SpeakerLabelButton
+                    speakerId={activeId}
+                    displaySpeaker={label}
+                    editingSpeakerId={editingSpeakerId}
+                    draftName={draftName}
+                    onStartEdit={startEdit}
+                    onDraftChange={setDraftName}
+                    onCommitEdit={commitEdit}
+                    onCancelEdit={() => setEditingSpeakerId(null)}
+                  />
                 </div>
 
-                <p
-                  className="caption-font"
-                  style={{
-                    fontSize: `${settings.fontSizePx}px`,
-                    lineHeight: settings.lineHeight,
-                    fontWeight: isUrgent && !settings.calmMode ? 700 : 400,
-                    fontStyle: isWhisper ? "italic" : "normal",
-                    opacity: isWhisper ? 0.9 : 1,
-                  }}
-                >
-                  {isWhisper && (
-                    <VolumeX className="mr-2 inline h-4 w-4 opacity-70" aria-hidden="true" />
-                  )}
-                  {entry.text}
-                </p>
-              </article>
+                {laneTurns.length === 0 ? (
+                  <p className="text-sm" style={{ color: "var(--text-muted)" }}>
+                    Waiting for {label.toLowerCase()}...
+                  </p>
+                ) : (
+                  <div className="flex flex-col gap-5">
+                    {laneTurns.map((turn) => (
+                      <div key={turn.id}>
+                        {renderTurnCues(turn) && (
+                          <div className="mb-1">{renderTurnCues(turn)}</div>
+                        )}
+                        <TurnBody turn={turn} settings={settings} />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             );
-          })
-        )}
-      </div>
+          })}
+        </div>
+      ) : settings.layoutMode === "log" ? (
+        <div
+          className="mx-auto flex flex-col divide-y"
+          style={{
+            maxWidth: `${Math.max(settings.readingWidthCh, 64)}ch`,
+            borderColor: "var(--border-subtle)",
+          }}
+          aria-live="polite"
+          aria-atomic="false"
+        >
+          {turns.map((turn) => {
+            const displaySpeaker = speakerNames[turn.speaker_id] || turn.speaker_label;
+            return (
+              <div
+                key={turn.id}
+                className="grid grid-cols-1 gap-2 py-4 sm:grid-cols-[96px_1fr]"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <span
+                  className="tabular-nums pt-1 text-[13px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {new Date(turn.start_ms).toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                  })}
+                </span>
+                <div>
+                  <div className="mb-1 flex flex-wrap items-center">
+                    <SpeakerLabelButton
+                      speakerId={turn.speaker_id}
+                      displaySpeaker={displaySpeaker}
+                      editingSpeakerId={editingSpeakerId}
+                      draftName={draftName}
+                      onStartEdit={startEdit}
+                      onDraftChange={setDraftName}
+                      onCommitEdit={commitEdit}
+                      onCancelEdit={() => setEditingSpeakerId(null)}
+                    />
+                    {renderTurnCues(turn)}
+                  </div>
+                  <TurnBody turn={turn} settings={settings} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        /* Default Cinema Mode: continuous YouTube / Netflix / Prime flowing captions */
+        <div
+          className="mx-auto flex flex-col gap-6"
+          style={{ maxWidth: `${settings.readingWidthCh}ch` }}
+          aria-live="polite"
+          aria-atomic="false"
+        >
+          {turns.map((turn, idx) => {
+            const displaySpeaker = speakerNames[turn.speaker_id] || turn.speaker_label;
+            const showSpeakerLine = distinctSpeakers.length > 1 || idx === 0;
+            return (
+              <div key={turn.id} className="flex flex-col gap-1">
+                {showSpeakerLine && (
+                  <div className="flex flex-wrap items-center">
+                    <SpeakerLabelButton
+                      speakerId={turn.speaker_id}
+                      displaySpeaker={displaySpeaker}
+                      editingSpeakerId={editingSpeakerId}
+                      draftName={draftName}
+                      onStartEdit={startEdit}
+                      onDraftChange={setDraftName}
+                      onCommitEdit={commitEdit}
+                      onCancelEdit={() => setEditingSpeakerId(null)}
+                    />
+                    {renderTurnCues(turn)}
+                  </div>
+                )}
+                {!showSpeakerLine && renderTurnCues(turn)}
+                <TurnBody turn={turn} settings={settings} />
+              </div>
+            );
+          })}
+        </div>
+      )}
 
-      {!autoScroll && captions.length > 0 && (
+      {!autoScroll && turns.length > 0 && (
         <button
           type="button"
           onClick={jumpToLive}
-          className="fixed bottom-20 right-6 z-20 flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold shadow-lg"
+          className="fixed bottom-16 right-6 z-20 flex items-center gap-1.5 rounded-full px-4 py-2 text-[13px] font-semibold shadow-lg transition-[opacity,transform] duration-150 ease-out"
           style={{
             backgroundColor: "var(--accent)",
             color: "var(--accent-contrast)",
           }}
         >
           <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-          Jump to Live
+          Jump to live
         </button>
       )}
     </section>
