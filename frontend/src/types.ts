@@ -86,13 +86,13 @@ export const DEFAULT_SETTINGS: AccessibilitySettings = {
   theme: "dark",
   font: "atkinson",
   layoutMode: "cinema",
-  fontSizePx: 26,
-  lineHeight: 1.55,
-  readingWidthCh: 60,
+  fontSizePx: 20,
+  lineHeight: 1.5,
+  readingWidthCh: 64,
   calmMode: false,
   emotionStyling: true,
   hazardFlash: false,
-  showTelemetry: false,
+  showTelemetry: true,
 };
 
 export interface PopoutSyncPayload {

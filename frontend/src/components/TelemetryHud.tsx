@@ -6,38 +6,59 @@ interface TelemetryHudProps {
 }
 
 export function TelemetryHud({ telemetry, serverStatus }: TelemetryHudProps) {
+  const rawDevice = serverStatus.device.trim();
+  const deviceLabel =
+    rawDevice.toLowerCase() === "cuda" ? "T4 CUDA" : rawDevice.toUpperCase();
+
   return (
     <div
-      className="tabular-nums flex flex-wrap items-center justify-between gap-3 border-b px-5 py-1.5 text-[13px]"
+      className="tabular-nums flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b px-5 py-2 text-[13px]"
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border-subtle)",
-        color: "var(--text-secondary)",
+        color: "var(--text-muted)",
       }}
     >
-      <div className="flex flex-wrap items-center gap-4">
-        <span>
-          Device {serverStatus.device.toUpperCase()}
-        </span>
-        <span>
-          ASR {telemetry ? `${telemetry.asr_ms.toFixed(0)} ms` : "--"}
-        </span>
-        <span>
-          SED {telemetry ? `${telemetry.sed_ms.toFixed(0)} ms` : "--"}
-        </span>
-        <span>
-          SER {telemetry ? `${telemetry.ser_ms.toFixed(0)} ms` : "--"}
-        </span>
-        <span>
-          RTF {telemetry ? telemetry.rtf.toFixed(3) : "--"}
-        </span>
-        <span>
-          Dropped {telemetry ? telemetry.queue_dropped : 0}
-        </span>
-      </div>
-      <span className="truncate" style={{ color: "var(--text-muted)" }}>
-        {Object.values(serverStatus.models).join(" · ")}
+      <span className="font-medium" style={{ color: "var(--text-muted)" }}>
+        Telemetry HUD:
       </span>
+      <span style={{ color: "var(--text-secondary)" }}>
+        ASR {telemetry ? `${telemetry.asr_ms.toFixed(1)} ms` : "--"}
+      </span>
+      <span aria-hidden="true" style={{ color: "var(--border-subtle)" }}>
+        |
+      </span>
+      <span style={{ color: "var(--text-secondary)" }}>
+        SED {telemetry ? `${telemetry.sed_ms.toFixed(1)} ms` : "--"}
+      </span>
+      <span aria-hidden="true" style={{ color: "var(--border-subtle)" }}>
+        |
+      </span>
+      <span style={{ color: "var(--text-secondary)" }}>
+        SER {telemetry ? `${telemetry.ser_ms.toFixed(1)} ms` : "--"}
+      </span>
+      <span aria-hidden="true" style={{ color: "var(--border-subtle)" }}>
+        |
+      </span>
+      <span style={{ color: "var(--text-secondary)" }}>
+        Total {telemetry ? `${telemetry.total_ms.toFixed(1)} ms` : "--"}
+      </span>
+      <span aria-hidden="true" style={{ color: "var(--border-subtle)" }}>
+        |
+      </span>
+      <span style={{ color: "var(--text-secondary)" }}>
+        RTF {telemetry ? telemetry.rtf.toFixed(3) : "--"} ({deviceLabel})
+      </span>
+      {telemetry && telemetry.queue_dropped > 0 && (
+        <>
+          <span aria-hidden="true" style={{ color: "var(--border-subtle)" }}>
+            |
+          </span>
+          <span style={{ color: "var(--text-muted)" }}>
+            Dropped {telemetry.queue_dropped}
+          </span>
+        </>
+      )}
     </div>
   );
 }
